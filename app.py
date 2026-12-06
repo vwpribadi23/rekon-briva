@@ -8291,8 +8291,6 @@ def prepare_indomaret_fmss_dataframe(uploaded_file, recon_dates):
     desc = df[col_desc].fillna("").astype(str)
     scope = status.eq("SUKSES") & desc.str.contains("INDOMARET", case=False, regex=False)
     df = df.loc[scope].copy()
-    if df.empty:
-        raise ValueError("Tidak ada deposit FMSS INDOMARET sukses dalam file.")
 
     refs = df[col_desc].apply(_extract_indomaret_fmss_refs)
     df["FMSS_PAYMENT_REF"] = refs.apply(lambda x: x[0])
@@ -8311,7 +8309,7 @@ def prepare_indomaret_fmss_dataframe(uploaded_file, recon_dates):
         search_dates.add(d + timedelta(days=1))
 
     dt_date = pd.to_datetime(df["FMSS_DATETIME"], errors="coerce").dt.date
-    df = df.loc[dt_date.isin(search_dates)].copy()
+    df = df.loc[dt_date.isin(search_dates) | dt_date.isna()].copy()
 
     valid = (
         df["FMSS_PAYMENT_REF"].notna()
@@ -8362,15 +8360,127 @@ def _indomaret_dynamic_pending_window(df_matched):
     return seconds, meta
 
 
-def reconcile_indomaret(source_file, fmss_file):
+INDOMARET_ENGINE_VERSION = "2.0.0"
+
+
+def _indomaret_concat(frames):
+    nonempty = [f for f in frames if isinstance(f, pd.DataFrame) and not f.empty]
+    return pd.concat(nonempty, ignore_index=True, sort=False) if nonempty else pd.DataFrame()
+
+
+def _indomaret_read_fmss_files(files, dates):
+    """Gabungkan laporan D dan D+1; hapus overlap identik antarfile saja.
+    Duplikasi dalam satu file dan ID deposit sama dengan data berbeda tetap untuk audit.
+    """
+    from collections import Counter
+    files = list(files) if isinstance(files, (list, tuple)) else [files]
+    if not files:
+        raise ValueError("Upload minimal satu file FMSS.")
+    seen_files, max_occurrences = set(), Counter()
+    frames, invalids, report_meta = [], [], []
+    for f in files:
+        f.seek(0); raw = f.read(); f.seek(0)
+        signature = hashlib.sha256(raw if isinstance(raw, bytes) else raw.encode()).hexdigest()
+        if signature in seen_files:
+            continue
+        seen_files.add(signature)
+        valid, invalid = prepare_indomaret_fmss_dataframe(f, dates)
+        name = getattr(f, "name", "FMSS")
+        snapshot = extract_h0_snapshot_datetime_from_filename(name)
+        # Exact canonical transaction, including deposit ID. Missing IDs are never deduplicated.
+        seen_here = Counter(); keep = []
+        for _, row in valid.iterrows():
+            dep = str(row.get("FMSS_ID_DEPOSIT", "")).strip().strip('"')
+            key = (dep, row.get("FMSS_PAYMENT_REF"), row.get("FMSS_TRANSACTION_ID"),
+                   row.get("FMSS_NOMINAL"), row.get("FMSS_DATETIME"),
+                   row.get("FMSS_ID_OUTLET"), row.get("FMSS_DESCRIPTION"))
+            # pd.NA in a hash key is unsafe for equality. Canonicalize to strings.
+            key = tuple("" if pd.isna(x) else str(x) for x in key)
+            seen_here[key] += 1
+            keep.append(not dep or dep in {"<NA>", "nan", "None"} or seen_here[key] > max_occurrences[key])
+        for k,v in seen_here.items():
+            max_occurrences[k] = max(max_occurrences[k], v)
+        report_meta.append({"FILE": name, "EXPORT_TIME": snapshot, "VALID_IN_SCOPE": len(valid),
+                            "INVALID_IN_SCOPE": len(invalid), "OVERLAP_REMOVED": len(valid)-sum(keep),
+                            "OBSERVED_START": valid["FMSS_DATETIME"].min(), "OBSERVED_END": valid["FMSS_DATETIME"].max()})
+        valid = valid.loc[keep].copy(); valid["FMSS_SOURCE_FILE"] = name
+        invalid = invalid.copy(); invalid["FMSS_SOURCE_FILE"] = name
+        frames.append(valid); invalids.append(invalid)
+    return (pd.concat(frames, ignore_index=True, sort=False),
+            _indomaret_concat(invalids), pd.DataFrame(report_meta))
+
+
+def _indomaret_performance_v2(matched):
+    """Satu klasifikasi per matched, termasuk cross-day. Baseline per tanggal source.
+    Batch adalah pola waktu, bukan diagnosis penyebab atau SLA resmi.
+    """
+    work = matched.copy().reset_index(drop=True)
+    if work.empty:
+        return work, pd.DataFrame(), pd.DataFrame()
+    src = pd.to_datetime(work["_TANGGAL_DT"], errors="coerce")
+    dst = pd.to_datetime(work["MATCH_FMSS_DATETIME"], errors="coerce")
+    lag = (dst-src).dt.total_seconds()
+    work["POSTING_LATENCY_SECONDS"] = lag
+    work["PERFORMANCE_CLASS"] = "TIME_ANOMALY"
+    work["BATCH_ID"] = ""
+    work["SLOW_THRESHOLD_SECONDS"] = float("nan")
+    valid = src.notna() & dst.notna() & lag.ge(0)
+    strong = work["MATCH_CONFIDENCE"].eq("STRONG")
+    work.loc[valid & ~strong, "PERFORMANCE_CLASS"] = "PAIRING_REVIEW"
+    eligible = valid & strong
+    same_day = src.dt.date.eq(dst.dt.date)
+    work.loc[eligible & same_day, "PERFORMANCE_CLASS"] = "BASELINE_INSUFFICIENT"
+    work.loc[eligible & ~same_day, "PERFORMANCE_CLASS"] = "CROSS_DAY_REVIEW"
+    batches, daily = [], []
+    for day in sorted(src.dropna().dt.date.unique()):
+        day_mask = eligible & src.dt.date.eq(day)
+        base = lag.loc[day_mask & same_day]
+        # Robust baseline: upper quartile / MAD, not P95 of a contaminated population.
+        if len(base) >= 10:
+            median = float(base.median()); q25, q75 = base.quantile([.25,.75])
+            mad = float((base-median).abs().median())
+            threshold = max(2*median, float(q75+3*(q75-q25)), median+6*1.4826*mad, 1.0)
+            work.loc[day_mask, "SLOW_THRESHOLD_SECONDS"] = threshold
+            work.loc[day_mask & same_day & lag.le(threshold), "PERFORMANCE_CLASS"] = "NORMAL"
+            work.loc[day_mask & lag.gt(threshold), "PERFORMANCE_CLASS"] = "ISOLATED_OUTLIER"
+            slow = work.loc[day_mask & lag.gt(threshold)].sort_values("MATCH_FMSS_DATETIME")
+            # Adaptive proximity in release time; this is a duration guard, never a clock-hour rule.
+            split_seconds = max(1.0, min(600.0, median*2))
+            if not slow.empty:
+                groups = slow["MATCH_FMSS_DATETIME"].diff().dt.total_seconds().gt(split_seconds).cumsum()
+                for _, cluster in slow.groupby(groups, sort=False):
+                    if len(cluster) < 5:
+                        continue
+                    ss, se = cluster["_TANGGAL_DT"].min(), cluster["_TANGGAL_DT"].max()
+                    rs, re_ = cluster["MATCH_FMSS_DATETIME"].min(), cluster["MATCH_FMSS_DATETIME"].max()
+                    source_span, release_span = (se-ss).total_seconds(), (re_-rs).total_seconds()
+                    # Require material latency separation + substantial release compression.
+                    if source_span <= 0 or release_span > .35*source_span or cluster["POSTING_LATENCY_SECONDS"].median() < 3*max(median, 1):
+                        continue
+                    batch_id = f"{day}-B{len(batches)+1}"
+                    work.loc[cluster.index, "PERFORMANCE_CLASS"] = "INFERRED_BATCH_DELAY"
+                    work.loc[cluster.index, "BATCH_ID"] = batch_id
+                    batches.append({"BATCH_ID": batch_id, "SOURCE_DATE": day, "SOURCE_START": ss, "SOURCE_END": se,
+                                    "RELEASE_START": rs, "RELEASE_END": re_, "NOMINAL": cluster["NOMINAL_ASLI"].sum(),
+                                    "CROSS_DAY_COUNT": int((~same_day.loc[cluster.index]).sum()),
+                                    **_posting_stats(cluster["POSTING_LATENCY_SECONDS"])})
+        daily.append({"DATE": day, "BASELINE_SAMPLES": len(base),
+                      "SLOW_THRESHOLD_SECONDS": float(work.loc[day_mask,"SLOW_THRESHOLD_SECONDS"].iloc[0]) if day_mask.any() else None})
+    return work, pd.DataFrame(batches), pd.DataFrame(daily)
+
+
+def reconcile_indomaret(source_file, fmss_file, fmss_coverage_verified=False, source_coverage_verified=False, now_value=None):
     source, invalid_source = prepare_indomaret_source_dataframe(source_file)
     recon_dates = sorted(source["_TANGGAL_DT"].dt.date.dropna().unique())
     if not recon_dates:
         raise ValueError("Tanggal transaksi INDOMARET tidak ditemukan.")
 
-    fmss, invalid_fmss = prepare_indomaret_fmss_dataframe(fmss_file, recon_dates)
-    recon_now = get_jakarta_now()
-    recon_mode = get_recon_mode(recon_dates, recon_now)
+    fmss, invalid_fmss, fmss_files_meta = _indomaret_read_fmss_files(fmss_file, recon_dates)
+    recon_now = now_value or get_jakarta_now()
+    today = recon_now.date()
+    recon_mode = "MIXED" if today in recon_dates and len(recon_dates)>1 else get_recon_mode(recon_dates, recon_now)
+    if any(d > today for d in recon_dates):
+        raise ValueError("Tanggal transaksi source berada di masa depan; verifikasi file.")
 
     s_records = source.to_dict("records")
     f_records = fmss.to_dict("records")
@@ -8497,99 +8607,134 @@ def reconcile_indomaret(source_file, fmss_file):
     df_conflict = pd.DataFrame(conflicts)
     df_ambiguous = pd.DataFrame(ambiguous)
 
-    pending_window_seconds, pending_meta = _indomaret_dynamic_pending_window(df_matched)
+    # V2 post-match analysis only; all genuine unmatched stay visible.
+    df_matched, batches, perf_daily = _indomaret_performance_v2(df_matched)
+    normal = df_matched.loc[df_matched["PERFORMANCE_CLASS"].eq("NORMAL")] if not df_matched.empty else pd.DataFrame()
+    pending_window_seconds, pending_meta = _indomaret_dynamic_pending_window(normal)
     source_snapshot = extract_h0_snapshot_datetime_from_filename(getattr(source_file, "name", ""))
-    fmss_snapshot = extract_h0_snapshot_datetime_from_filename(getattr(fmss_file, "name", ""))
-    if pd.isna(source_snapshot) and not source.empty:
-        source_snapshot = pd.to_datetime(source["_TANGGAL_DT"], errors="coerce").max()
-    if pd.isna(fmss_snapshot) and not fmss.empty:
-        fmss_snapshot = pd.to_datetime(fmss["FMSS_DATETIME"], errors="coerce").max()
-
-    pending_fmss = pd.DataFrame()
-    pending_source = pd.DataFrame()
-    if recon_mode == "H0":
-        if not df_source_only.empty and pd.notna(fmss_snapshot):
-            src_dt = pd.to_datetime(df_source_only["_TANGGAL_DT"], errors="coerce")
-            age = (pd.Timestamp(fmss_snapshot) - src_dt).dt.total_seconds()
-            mask = age.le(pending_window_seconds) | age.lt(0)
-            pending_fmss = df_source_only.loc[mask].copy()
-            if not pending_fmss.empty:
-                pending_fmss["STATUS_MATCH"] = "PENDING_FMSS_POSTING - INDOMARET"
-                pending_fmss["PENDING_REASON"] = "Masih berada dalam dynamic posting window H0."
-            df_source_only = df_source_only.loc[~mask].copy()
-
-        if not df_fmss_only.empty and pd.notna(source_snapshot):
-            fdt = pd.to_datetime(df_fmss_only["FMSS_DATETIME"], errors="coerce")
-            mask = fdt.ge(pd.Timestamp(source_snapshot) - pd.Timedelta(seconds=pending_window_seconds))
-            pending_source = df_fmss_only.loc[mask].copy()
-            if not pending_source.empty:
-                pending_source["STATUS_MATCH"] = "PENDING_SOURCE_COVERAGE - INDOMARET"
-                pending_source["PENDING_REASON"] = "FMSS berada dekat ujung coverage file source INDOMARET H0."
-            df_fmss_only = df_fmss_only.loc[~mask].copy()
-
-    perf = calculate_posting_performance(df_matched, "INDOMARET")
-    regime = analyze_dynamic_posting_regimes(df_matched, "INDOMARET", recon_mode=recon_mode)
-
-    matched_nominal = float(df_matched["NOMINAL_ASLI"].sum()) if not df_matched.empty else 0.0
-    issue_fmss_nominal = float(df_source_only["NOMINAL_ASLI"].sum()) if not df_source_only.empty else 0.0
-    issue_source_nominal = float(df_fmss_only["FMSS_NOMINAL"].sum()) if not df_fmss_only.empty else 0.0
-
-    return {
-        "df_matched": df_matched,
-        "df_issue_fmss": df_source_only,
-        "df_issue_source": df_fmss_only,
-        "df_pending_fmss": pending_fmss,
-        "df_pending_source": pending_source,
-        "df_nominal_mismatch": df_mismatch,
-        "df_reference_conflict": df_conflict,
-        "df_ambiguous": df_ambiguous,
-        "df_invalid_source": invalid_source,
-        "df_invalid_fmss": invalid_fmss,
-        "recon_dates": recon_dates,
-        "recon_mode": recon_mode,
-        "recon_now_label": format_recon_now_label(recon_now),
-        "posting_performance": perf,
-        "posting_regime": regime,
-        "pending_window_seconds": pending_window_seconds,
-        "pending_meta": pending_meta,
-        "source_snapshot": source_snapshot,
-        "fmss_snapshot": fmss_snapshot,
-        "summary": {
-            "matched_count": len(df_matched),
-            "issue_fmss_count": len(df_source_only),
-            "issue_source_count": len(df_fmss_only),
-            "pending_fmss_count": len(pending_fmss),
-            "pending_source_count": len(pending_source),
-            "nominal_mismatch_count": len(df_mismatch),
-            "reference_conflict_count": len(df_conflict),
-            "ambiguous_count": len(df_ambiguous),
-            "invalid_count": len(invalid_source) + len(invalid_fmss),
-            "matched_nominal": matched_nominal,
-            "issue_fmss_nominal": issue_fmss_nominal,
-            "issue_source_nominal": issue_source_nominal,
-        }
-    }
+    # An export timestamp is not proof of the date range requested. For H0 only use
+    # filename timestamp from a file with observed records on that date.
+    fmss_snapshot = fmss_files_meta["EXPORT_TIME"].max() if not fmss_files_meta.empty else pd.NaT
+    fmss_dates = set(fmss["FMSS_DATETIME"].dt.date.dropna())
+    target_dates = set(recon_dates)
+    now_naive = pd.Timestamp(recon_now).tz_localize(None)
+    issue_source, issue_fmss, pending_fmss, pending_source, outside = [], [], [], [], []
+    daily, clusters = [], []
+    for day in recon_dates:
+        d1 = day + timedelta(days=1)
+        day_normal = normal.loc[normal["_TANGGAL_DT"].dt.date.eq(day)] if not normal.empty else normal
+        window, meta = _indomaret_dynamic_pending_window(day_normal)
+        # If today's sample is small, use conservative existing fallback, not long delayed batches.
+        mode = "H0" if day == today else "HISTORICAL"
+        sday = source.loc[source["_TANGGAL_DT"].dt.date.eq(day)]
+        mday = df_matched.loc[df_matched["_TANGGAL_DT"].dt.date.eq(day)] if not df_matched.empty else df_matched
+        uday = df_source_only.loc[df_source_only["_TANGGAL_DT"].dt.date.eq(day)] if not df_source_only.empty else df_source_only
+        fday = df_fmss_only.loc[df_fmss_only["FMSS_DATETIME"].dt.date.eq(day)] if not df_fmss_only.empty else df_fmss_only
+        for row in uday.to_dict("records"):
+            row["RECON_DATE"] = day
+            row["AGE_SECONDS"] = (now_naive-row["_TANGGAL_DT"]).total_seconds()
+            row["NORMAL_WINDOW_SECONDS"] = window
+            row["ACTION_REQUIRED"] = row["AGE_SECONDS"] > window
+            if mode == "H0":
+                # Snapshot max from each file may be unrelated to D. Require observed D.
+                exports = fmss_files_meta.loc[(fmss_files_meta["OBSERVED_END"].dt.date.eq(day)),"EXPORT_TIME"]
+                cutoff = exports.dropna().max() if not exports.empty else pd.NaT
+                if pd.isna(cutoff) and day in fmss_dates:
+                    cutoff = fmss.loc[fmss["FMSS_DATETIME"].dt.date.eq(day),"FMSS_DATETIME"].max()
+                age = (cutoff-row["_TANGGAL_DT"]).total_seconds() if pd.notna(cutoff) else None
+                if age is None or age <= window:
+                    row["STATUS_MATCH"] = "PENDING_FMSS_POSTING - INDOMARET"
+                    row["PENDING_REASON"] = "Snapshot FMSS belum cukup untuk menilai posting."
+                    pending_fmss.append(row); continue
+                row["STATUS_MATCH"] = "INDOMARET_ONLY - H0 REVIEW"
+                row["PENDING_REASON"] = "Melewati window normal pada data H0; investigasi, belum final."
+                pending_fmss.append(row); continue
+            # Day elapsed is NOT evidence that the export includes the full following day.
+            if not fmss_coverage_verified or d1 >= today:
+                row["STATUS_MATCH"] = "PENDING_D_PLUS_1_VERIFICATION" if d1 not in fmss_dates else "PENDING_FMSS_COVERAGE_VERIFICATION"
+                row["PENDING_REASON"] = "Verifikasi FMSS D dan D+1; bukti cakupan hari penuh belum ada."
+                pending_fmss.append(row); continue
+            row["STATUS_MATCH"] = "INDOMARET_ONLY"
+            row["PENDING_REASON"] = "Tidak ditemukan dalam cakupan D dan D+1 yang dikonfirmasi PIC."
+            issue_source.append(row)
+        for row in fday.to_dict("records"):
+            row["RECON_DATE"] = day
+            row["AGE_SECONDS"] = (now_naive-row["FMSS_DATETIME"]).total_seconds()
+            row["NORMAL_WINDOW_SECONDS"] = window
+            row["ACTION_REQUIRED"] = row["AGE_SECONDS"] > window
+            if mode == "H0" or not source_coverage_verified:
+                row["STATUS_MATCH"] = "PENDING_SOURCE_COVERAGE - INDOMARET"
+                row["PENDING_REASON"] = "Verifikasi source D dan D-1 (kemungkinan carryover), serta cakupan snapshot."
+                pending_source.append(row)
+            else:
+                row["STATUS_MATCH"] = "FMSS_ONLY - INDOMARET"
+                issue_fmss.append(row)
+        # Detect concentrated missing run independently of any incident report.
+        if len(uday) >= 5 and not mday.empty:
+            timeline = pd.concat([mday[["_TANGGAL_DT"]].assign(MISSING=False), uday[["_TANGGAL_DT"]].assign(MISSING=True)]).sort_values("_TANGGAL_DT",kind="stable")
+            run = timeline["MISSING"].ne(timeline["MISSING"].shift()).cumsum()
+            for _, block in timeline.groupby(run):
+                if not bool(block["MISSING"].iloc[0]) or len(block)<5:
+                    continue
+                clusters.append({"DATE": day,"COUNT":len(block),"SOURCE_START":block["_TANGGAL_DT"].min(),"SOURCE_END":block["_TANGGAL_DT"].max(),"AT_END":block.index.equals(timeline.tail(len(block)).index)})
+        daily.append({"DATE": day, "MODE": mode, "SOURCE_VALID": len(sday), "MATCHED":len(mday),
+                      "UNMATCHED_SOURCE":len(uday), "UNMATCHED_FMSS_TARGET":len(fday),
+                      "FMSS_D_OBSERVED":day in fmss_dates, "FMSS_D_PLUS_1_OBSERVED":d1 in fmss_dates,
+                      "NORMAL_WINDOW_SECONDS":window, "BASELINE_SAMPLES":meta["sample_count"], "WINDOW_METHOD":meta["source"],
+                      "NORMAL_COUNT": int(mday["PERFORMANCE_CLASS"].eq("NORMAL").sum()) if not mday.empty else 0,
+                      "BATCH_COUNT": int(mday["PERFORMANCE_CLASS"].eq("INFERRED_BATCH_DELAY").sum()) if not mday.empty else 0,
+                      "CROSS_DAY_COUNT": int(mday["DATE_RELATION"].eq("CROSS_DAY").sum()) if not mday.empty else 0})
+    if not df_fmss_only.empty:
+        for row in df_fmss_only.loc[~df_fmss_only["FMSS_DATETIME"].dt.date.isin(target_dates)].to_dict("records"):
+            row["STATUS_MATCH"] = "FMSS_D_PLUS_1_OUTSIDE_TARGET"
+            row["PENDING_REASON"] = "Search pool saja; tidak menjadi issue tanggal target."
+            outside.append(row)
+    issue_source, issue_fmss = pd.DataFrame(issue_source), pd.DataFrame(issue_fmss)
+    pending_fmss, pending_source, outside = pd.DataFrame(pending_fmss), pd.DataFrame(pending_source), pd.DataFrame(outside)
+    def nominal(frame, col):
+        return float(frame[col].sum()) if not frame.empty and col in frame else 0.0
+    def count_class(label):
+        return int(df_matched["PERFORMANCE_CLASS"].eq(label).sum()) if not df_matched.empty else 0
+    # Each matched row accounted for exactly once; positive valid cross-day included in overall.
+    all_valid = df_matched.loc[~df_matched["PERFORMANCE_CLASS"].isin(["TIME_ANOMALY","PAIRING_REVIEW"])] if not df_matched.empty else df_matched
+    stats = lambda frame: _posting_stats(frame["POSTING_LATENCY_SECONDS"] if not frame.empty else [])
+    summary = {"matched_count":len(df_matched), "matched_nominal":nominal(df_matched,"NOMINAL_ASLI"),
+               "issue_fmss_count":len(issue_fmss),"issue_fmss_nominal":nominal(issue_fmss,"FMSS_NOMINAL"),
+               "issue_source_count":len(issue_source),"issue_source_nominal":nominal(issue_source,"NOMINAL_ASLI"),
+               "pending_fmss_count":len(pending_fmss),"pending_fmss_nominal":nominal(pending_fmss,"NOMINAL_ASLI"),
+               "pending_source_count":len(pending_source),"pending_source_nominal":nominal(pending_source,"FMSS_NOMINAL"),
+               "outside_count":len(outside),"outside_nominal":nominal(outside,"FMSS_NOMINAL"),
+               "nominal_mismatch_count":len(df_mismatch),"reference_conflict_count":len(df_conflict),"ambiguous_count":len(df_ambiguous),
+               "invalid_count":len(invalid_source)+len(invalid_fmss),"normal_count":count_class("NORMAL"),
+               "batch_count":count_class("INFERRED_BATCH_DELAY"), "outlier_count":count_class("ISOLATED_OUTLIER"),
+               "cross_day_review_count":count_class("CROSS_DAY_REVIEW"),"time_anomaly_count":count_class("TIME_ANOMALY"),
+               "pairing_review_count":count_class("PAIRING_REVIEW"),"baseline_insufficient_count":count_class("BASELINE_INSUFFICIENT"),
+               "cross_day_total":int(df_matched["DATE_RELATION"].eq("CROSS_DAY").sum()) if not df_matched.empty else 0}
+    return {"engine_version":INDOMARET_ENGINE_VERSION,"summary":summary,"df_matched":df_matched,
+            "df_issue_fmss":issue_fmss,"df_issue_source":issue_source,"df_pending_fmss":pending_fmss,"df_pending_source":pending_source,
+            "df_outside_target":outside,"df_nominal_mismatch":df_mismatch,"df_reference_conflict":df_conflict,"df_ambiguous":df_ambiguous,
+            "df_invalid_source":invalid_source,"df_invalid_fmss":invalid_fmss,"recon_dates":recon_dates,"recon_mode":recon_mode,
+            "recon_now_label":format_recon_now_label(recon_now),"source_snapshot":source_snapshot,"fmss_snapshot":fmss_snapshot,
+            "fmss_coverage_verified":bool(fmss_coverage_verified),"source_coverage_verified":bool(source_coverage_verified),
+            "df_daily":pd.DataFrame(daily),"df_batches":batches,"df_unmatched_clusters":pd.DataFrame(clusters),"df_fmss_files":fmss_files_meta,
+            "df_perf_daily":perf_daily,"normal_stats":stats(normal),"overall_stats":stats(all_valid)}
 
 
 def _indomaret_export_xlsx(result):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         pd.DataFrame([result.get("summary", {})]).to_excel(writer, sheet_name="SUMMARY", index=False)
-        sheets = [
-            ("MATCHED", result.get("df_matched")),
-            ("ISSUE_FMSS", result.get("df_issue_fmss")),
-            ("ISSUE_INDOMARET", result.get("df_issue_source")),
-            ("PENDING_FMSS", result.get("df_pending_fmss")),
-            ("PENDING_SOURCE", result.get("df_pending_source")),
-            ("NOMINAL_MISMATCH", result.get("df_nominal_mismatch")),
-            ("REFERENCE_CONFLICT", result.get("df_reference_conflict")),
-            ("AMBIGUOUS", result.get("df_ambiguous")),
-            ("INVALID_SOURCE", result.get("df_invalid_source")),
-            ("INVALID_FMSS", result.get("df_invalid_fmss")),
-        ]
-        for name, frame in sheets:
-            frame = frame if isinstance(frame, pd.DataFrame) else pd.DataFrame()
+        sheets = [("MATCHED","df_matched"),("ISSUE_FMSS","df_issue_fmss"),("ISSUE_INDOMARET","df_issue_source"),
+                  ("PENDING_INDOMARET_ONLY","df_pending_fmss"),("PENDING_FMSS_ONLY","df_pending_source"),
+                  ("FMSS_OUTSIDE_TARGET","df_outside_target"),("NOMINAL_MISMATCH","df_nominal_mismatch"),
+                  ("REFERENCE_CONFLICT","df_reference_conflict"),("AMBIGUOUS","df_ambiguous"),("INVALID_SOURCE","df_invalid_source"),
+                  ("INVALID_FMSS","df_invalid_fmss"),("DAILY_COVERAGE","df_daily"),("BATCH_DELAY","df_batches"),
+                  ("UNMATCHED_CLUSTER","df_unmatched_clusters"),("FMSS_FILES","df_fmss_files"),("DAILY_BASELINE","df_perf_daily")]
+        for name,key in sheets:
+            frame = result.get(key, pd.DataFrame())
             frame.to_excel(writer, sheet_name=name[:31], index=False)
+        pd.DataFrame([{"GROUP":"NORMAL",**result["normal_stats"]},{"GROUP":"OVERALL_VALID_STRONG",**result["overall_stats"]}]).to_excel(writer,sheet_name="PERFORMANCE",index=False)
+        pd.DataFrame([{"MODE":result["recon_mode"],"FMSS_COVERAGE_VERIFIED":result["fmss_coverage_verified"],"SOURCE_COVERAGE_VERIFIED":result["source_coverage_verified"],"RUN_TIME":result["recon_now_label"],"SOURCE_EXPORT_TIME":result["source_snapshot"],"FMSS_LAST_EXPORT_TIME":result["fmss_snapshot"]}]).to_excel(writer,sheet_name="VERIFICATION",index=False)
     output.seek(0)
     return output.getvalue()
 
@@ -8598,146 +8743,85 @@ def render_indomaret_dashboard():
     result = st.session_state.get("indomaret_result", {})
     if not result:
         return
-    summary = result.get("summary", {})
-    st.divider()
-    st.subheader("🎯 Ringkasan Rekonsiliasi INDOMARET")
-    st.caption(f"Periode rekonsiliasi: **{safe_date_string(result.get('recon_dates', []))}**")
-
-    if result.get("recon_mode") == "H0":
-        st.info(
-            "🟦 **Rekonsiliasi H0 / Intraday.** Unmatched terbaru tidak langsung "
-            "dinyatakan issue. Dynamic pending window dihitung dari performa matched hari ini."
-        )
-
+    summary = result["summary"]
+    st.divider(); st.subheader("🎯 Ringkasan Rekonsiliasi INDOMARET")
+    st.caption(f"Periode target (tanggal source): **{safe_date_string(result['recon_dates'])}** · {result['recon_mode']} · V2")
+    if result["recon_mode"] in {"H0","MIXED"}:
+        st.info("Tanggal berjalan dinilai per tanggal (H0/provisional). Tanggal sebelumnya tidak otomatis dianggap memiliki coverage lengkap.")
     a,b,c,d = st.columns(4)
-    a.metric("✅ Matched Sempurna", f"{summary.get('matched_count',0):,} Trx")
-    b.metric("⚠️ Issue FMSS", f"{summary.get('issue_fmss_count',0):,} Trx")
-    c.metric("⚠️ Issue INDOMARET", f"{summary.get('issue_source_count',0):,} Trx")
-    critical = summary.get('nominal_mismatch_count',0)+summary.get('reference_conflict_count',0)+summary.get('ambiguous_count',0)
-    d.metric("🚨 Critical Review", f"{critical:,} Trx")
-
-    if result.get("recon_mode") == "H0":
-        p1,p2,p3 = st.columns(3)
-        p1.metric("⏳ Pending FMSS", f"{summary.get('pending_fmss_count',0):,} Trx")
-        p2.metric("⏳ Pending Source Coverage", f"{summary.get('pending_source_count',0):,} Trx")
-        p3.metric("Dynamic Posting Window", format_duration_compact(result.get("pending_window_seconds")))
-        meta = result.get("pending_meta", {})
-        st.caption(
-            f"Window source: **{meta.get('source','-')}** · sample **{meta.get('sample_count',0):,} matched** · "
-            f"median **{format_duration_compact(meta.get('median'))}** · "
-            f"P95 **{format_duration_compact(meta.get('p95'))}** · P99 **{format_duration_compact(meta.get('p99'))}**."
-        )
-
-    regime = result.get("posting_regime", {})
-    perf = result.get("posting_performance", {})
-    if regime.get("available"):
-        normal = regime.get("normal", {})
+    a.metric("✅ Matched Sempurna", f"{summary['matched_count']:,} Trx")
+    b.metric("⚠️ Issue FMSS", f"{summary['issue_fmss_count']:,} Trx"); b.caption("FMSS Only")
+    c.metric("⚠️ Issue INDOMARET", f"{summary['issue_source_count']:,} Trx"); c.caption("INDOMARET Only")
+    critical = sum(summary[k] for k in ["nominal_mismatch_count","reference_conflict_count","ambiguous_count","invalid_count"])
+    d.metric("🚨 Critical Review", f"{critical:,} Record")
+    pf, ps = summary['pending_fmss_count'], summary['pending_source_count']
+    if pf or ps:
+        st.warning("Rekonsiliasi belum final. Unmatched tetap perlu ditindaklanjuti; status pending bukan bukti transaksi sudah masuk atau alasan menunda eskalasi.")
+        p1,p2=st.columns(2)
+        p1.metric("INDOMARET Only — Pending Verification",f"{pf:,} Trx"); p1.caption(format_rupiah(summary['pending_fmss_nominal']))
+        p2.metric("FMSS Only — Pending Verification",f"{ps:,} Trx"); p2.caption(format_rupiah(summary['pending_source_nominal']))
+        if pf:
+            st.info("Historical: tambahkan FMSS D+1 bila bukti belum tersedia. H0: perbarui snapshot FMSS. Jika transaksi tetap belum ditemukan, investigasi dan eskalasi sesuai SOP.")
+        if ps:
+            st.info("FMSS Only pending: verifikasi sumber INDOMARET dan kemungkinan posting carryover dari D-1.")
+    if critical:
+        st.warning("Ada critical review yang harus ditelusuri sebelum rekonsiliasi dinyatakan selesai.")
+    for row in result['df_unmatched_clusters'].to_dict('records'):
+        st.warning(f"Posting anomaly candidate: {row['COUNT']} transaksi source belum matched dalam satu rangkaian {row['SOURCE_START']} — {row['SOURCE_END']}. Periksa coverage atau posting tertunda; penyebab belum diketahui.")
+    if summary['outside_count']:
+        st.info(f"FMSS D+1 di luar scope target: {summary['outside_count']:,} Trx · {format_rupiah(summary['outside_nominal'])}. Search pool saja, bukan issue tanggal target.")
+    def perf_line(stats):
+        return " · ".join(f"{label} **{format_duration_compact(stats.get(key))}**" for label,key in [("Avg","average_seconds"),("Median","median_seconds"),("P95","p95_seconds"),("Fastest","fastest_seconds"),("Slowest","slowest_seconds")])
+    with st.container(border=True):
+        st.markdown("**⚡ Normal Posting Performance — INDOMARET → FMSS**")
+        if summary['normal_count']:
+            st.markdown(perf_line(result['normal_stats']))
+        else:
+            st.info("Belum ada baseline normal yang cukup; lihat detail performansi dan overall.")
+        st.caption(f"Basis {summary['normal_count']:,} dari {summary['matched_count']:,} matched. Baseline dinilai per tanggal source.")
+    for row in result['df_batches'].to_dict('records'):
         with st.container(border=True):
-            st.markdown("**⚡ Normal Posting Performance — INDOMARET → FMSS**")
-            st.markdown(
-                f"Avg **{format_duration_compact(normal.get('average_seconds'))}** · "
-                f"Median **{format_duration_compact(normal.get('median_seconds'))}** · "
-                f"P95 **{format_duration_compact(normal.get('p95_seconds'))}** · "
-                f"Fastest **{format_duration_compact(normal.get('fastest_seconds'))}** · "
-                f"Slowest **{format_duration_compact(normal.get('slowest_seconds'))}**"
-            )
-            st.caption(f"Basis **{regime.get('normal_count',0):,} transaksi NORMAL** dari matched dengan timestamp valid.")
-
-        if regime.get("settlement_detected"):
-            sett = regime.get("settlement", {})
-            with st.container(border=True):
-                title = "🌙 Inferred Settlement / Scheduler Pattern"
-                if regime.get("provisional"):
-                    title += " — H0 Provisional"
-                st.markdown(f"**{title}**")
-                st.markdown(
-                    f"**{regime.get('settlement_count',0):,} trx** · Median **{format_duration_compact(sett.get('median_seconds'))}** · "
-                    f"P95 **{format_duration_compact(sett.get('p95_seconds'))}** · Slowest **{format_duration_compact(sett.get('slowest_seconds'))}**"
-                )
-                st.caption(
-                    f"Confidence **{regime.get('confidence','NONE')} ({regime.get('confidence_score',0)*100:.0f}%)**. "
-                    "Pattern diinfer dari data matched; tidak memakai hardcode jam cutoff."
-                )
-
-        if regime.get("outlier_count",0) > 0:
-            out = regime.get("outlier", {})
-            st.warning(
-                f"⚠️ **Other Posting Outliers: {regime.get('outlier_count',0):,} trx** · "
-                f"Median {format_duration_compact(out.get('median_seconds'))} · "
-                f"Slowest {format_duration_compact(out.get('slowest_seconds'))}."
-            )
-    elif perf.get("available"):
-        st.info(
-            f"⚡ Posting Performance: Avg {format_duration_compact(perf.get('average_seconds'))}, "
-            f"Median {format_duration_compact(perf.get('median_seconds'))}, "
-            f"P95 {format_duration_compact(perf.get('p95_seconds'))}."
-        )
-
+            st.markdown("**⚠️ Detected Batch Delay — INDOMARET → FMSS**")
+            st.markdown(f"**{row['count']:,} Trx · {format_rupiah(row['NOMINAL'])}** · Cross-day {row['CROSS_DAY_COUNT']:,} Trx")
+            st.markdown(perf_line(row))
+            st.caption(f"Source: {row['SOURCE_START']} – {row['SOURCE_END']} | FMSS release: {row['RELEASE_START']} – {row['RELEASE_END']}")
+            st.caption("Seluruh transaksi cluster ini matched. Pola release diinfer dari data, bukan diagnosis cutoff/gangguan resmi.")
+    with st.container(border=True):
+        st.markdown("**Overall Posting Performance — seluruh strong matched dengan latency valid**")
+        st.markdown(perf_line(result['overall_stats']))
+        st.caption(f"Basis {result['overall_stats']['count']:,} transaksi; cross-day total {summary['cross_day_total']:,} (dapat termasuk batch).")
+        st.caption(f"Accounting: Normal {summary['normal_count']} · Batch {summary['batch_count']} · Outlier {summary['outlier_count']} · Cross-day review {summary['cross_day_review_count']} · Baseline insufficient {summary['baseline_insufficient_count']} · Time anomaly {summary['time_anomaly_count']} · Pairing review {summary['pairing_review_count']}.")
+        if sum(summary[k] for k in ['outlier_count','cross_day_review_count','time_anomaly_count','pairing_review_count','baseline_insufficient_count']):
+            st.warning("Ada transaksi performansi yang memerlukan review; lihat detail matched.")
     st.subheader("💰 Ringkasan Nominal")
-    n1,n2,n3 = st.columns(3)
-    n1.metric("Matched", format_rupiah(summary.get("matched_nominal",0)))
-    n2.metric("Issue FMSS", format_rupiah(summary.get("issue_fmss_nominal",0)))
-    n3.metric("Issue INDOMARET", format_rupiah(summary.get("issue_source_nominal",0)))
-
-    matched = result.get("df_matched", pd.DataFrame())
-    if not matched.empty:
-        with st.expander(f"✅ Lihat Matched Detail ({len(matched):,})", expanded=False):
-            detail = matched.copy()
-            detail["POSTING_DELAY"] = detail.get("POSTING_LATENCY_SECONDS", pd.Series(index=detail.index)).apply(format_duration_compact)
-            cols = [c for c in [
-                "SOURCE_PAYMENT_REF","SOURCE_TRANSACTION_ID","NOMINAL_ASLI","_TANGGAL_DT",
-                "MATCH_FMSS_DATETIME","POSTING_DELAY","FMSS_ID_DEPOSIT","FMSS_ID_OUTLET",
-                "MATCH_METHOD","MATCH_CONFIDENCE","DATE_RELATION"
-            ] if c in detail.columns]
-            st.dataframe(detail[cols], use_container_width=True, hide_index=True)
-
-    col1,col2 = st.columns(2)
+    n1,n2,n3=st.columns(3)
+    n1.metric("Matched",format_rupiah(summary['matched_nominal'])); n2.metric("Issue FMSS",format_rupiah(summary['issue_fmss_nominal'])); n3.metric("Issue INDOMARET",format_rupiah(summary['issue_source_nominal']))
+    def show_frame(frame, cols=None):
+        if not frame.empty:
+            st.dataframe(frame[[c for c in cols if c in frame.columns]] if cols else frame,use_container_width=True,hide_index=True)
+    source_cols=["SOURCE_PAYMENT_REF","SOURCE_TRANSACTION_ID","NOMINAL_ASLI","_TANGGAL_DT","STATUS_MATCH","AGE_SECONDS","NORMAL_WINDOW_SECONDS","ACTION_REQUIRED","PENDING_REASON"]
+    fmss_cols=["FMSS_PAYMENT_REF","FMSS_TRANSACTION_ID","FMSS_NOMINAL","FMSS_DATETIME","FMSS_ID_DEPOSIT","STATUS_MATCH","AGE_SECONDS","ACTION_REQUIRED","PENDING_REASON"]
+    with st.expander(f"✅ Lihat Matched Detail ({summary['matched_count']:,})"):
+        show_frame(result['df_matched'],["SOURCE_PAYMENT_REF","SOURCE_TRANSACTION_ID","NOMINAL_ASLI","_TANGGAL_DT","MATCH_FMSS_DATETIME","POSTING_LATENCY_SECONDS","PERFORMANCE_CLASS","BATCH_ID","FMSS_ID_DEPOSIT","FMSS_ID_OUTLET","MATCH_METHOD","MATCH_CONFIDENCE","DATE_RELATION"])
+    col1,col2=st.columns(2)
     with col1:
-        st.subheader("🚨 Issue FMSS")
-        frame = result.get("df_issue_fmss", pd.DataFrame())
-        if frame.empty:
-            st.success("Tidak ada confirmed Issue FMSS.")
-        else:
-            st.dataframe(frame[[c for c in ["SOURCE_PAYMENT_REF","SOURCE_TRANSACTION_ID","NOMINAL_ASLI","_TANGGAL_DT","STATUS_MATCH"] if c in frame.columns]], use_container_width=True, hide_index=True)
+        st.subheader("🚨 Issue FMSS (FMSS Only)")
+        if result['df_issue_fmss'].empty: st.caption("Tidak ada Issue FMSS terkonfirmasi dalam scope; cek pending/review.")
+        else: show_frame(result['df_issue_fmss'],fmss_cols)
     with col2:
-        st.subheader("🚨 Issue INDOMARET")
-        frame = result.get("df_issue_source", pd.DataFrame())
-        if frame.empty:
-            st.success("Tidak ada confirmed Issue INDOMARET source.")
-        else:
-            st.dataframe(frame[[c for c in ["FMSS_PAYMENT_REF","FMSS_TRANSACTION_ID","FMSS_NOMINAL","FMSS_DATETIME","FMSS_ID_DEPOSIT","STATUS_MATCH"] if c in frame.columns]], use_container_width=True, hide_index=True)
-
-    pending_fmss = result.get("df_pending_fmss", pd.DataFrame())
-    pending_source = result.get("df_pending_source", pd.DataFrame())
-    if not pending_fmss.empty or not pending_source.empty:
-        with st.expander("⏳ Lihat Pending H0", expanded=False):
-            if not pending_fmss.empty:
-                st.markdown("**Menunggu posting FMSS**")
-                st.dataframe(pending_fmss, use_container_width=True, hide_index=True)
-            if not pending_source.empty:
-                st.markdown("**Menunggu coverage source INDOMARET**")
-                st.dataframe(pending_source, use_container_width=True, hide_index=True)
-
-    critical_frames = [
-        ("Nominal Mismatch", result.get("df_nominal_mismatch", pd.DataFrame())),
-        ("Reference Conflict", result.get("df_reference_conflict", pd.DataFrame())),
-        ("Ambiguous", result.get("df_ambiguous", pd.DataFrame())),
-        ("Invalid Source", result.get("df_invalid_source", pd.DataFrame())),
-        ("Invalid FMSS", result.get("df_invalid_fmss", pd.DataFrame())),
-    ]
-    for label, frame in critical_frames:
-        if isinstance(frame, pd.DataFrame) and not frame.empty:
-            with st.expander(f"🚨 {label} ({len(frame):,})", expanded=False):
-                st.dataframe(frame, use_container_width=True, hide_index=True)
-
-    st.download_button(
-        "📥 Download Audit INDOMARET (.xlsx)",
-        data=_indomaret_export_xlsx(result),
-        file_name=f"Audit_INDOMARET_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
-        use_container_width=True,
-    )
+        st.subheader("🚨 Issue INDOMARET (INDOMARET Only)")
+        if result['df_issue_source'].empty: st.caption("Tidak ada Issue INDOMARET terkonfirmasi dalam scope; cek pending/review.")
+        else: show_frame(result['df_issue_source'],source_cols)
+    for label,key,cols in [("Pending INDOMARET Only — verifikasi FMSS","df_pending_fmss",source_cols),("Pending FMSS Only — verifikasi INDOMARET","df_pending_source",fmss_cols),("FMSS D+1 di luar scope","df_outside_target",fmss_cols),("Nominal Mismatch","df_nominal_mismatch",None),("Reference Conflict","df_reference_conflict",None),("Ambiguous","df_ambiguous",None),("Invalid Source","df_invalid_source",None),("Invalid FMSS","df_invalid_fmss",None)]:
+        frame=result[key]
+        if not frame.empty:
+            with st.expander(f"{label} ({len(frame):,})",expanded=key.startswith('df_pending')): show_frame(frame,cols)
+    with st.expander("📅 Coverage, H0 dan dynamic window per tanggal"):
+        show_frame(result['df_daily']); show_frame(result['df_fmss_files'])
+        st.caption("Tanggal yang teramati dan waktu export bukan bukti cakupan penuh. Konfirmasi coverage adalah tanggung jawab PIC.")
+    if not pf and not ps and not critical and not summary['issue_fmss_count'] and not summary['issue_source_count']:
+        st.success("Semua transaksi source valid yang di-upload telah matched. Kesimpulan terbatas pada cakupan file yang tersedia.")
+    st.download_button("📥 Download Audit INDOMARET (.xlsx)",data=_indomaret_export_xlsx(result),file_name=f"Audit_INDOMARET_V2_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",type="primary",use_container_width=True)
 
 
 # ============================================================
@@ -11144,24 +11228,39 @@ if pilihan_bank == "BRIVA":
 
 elif pilihan_bank == "INDOMARET":
 
+    def _reset_indomaret_v2_result():
+        st.session_state.sudah_diproses = False
+        st.session_state.indomaret_result = {}
+
+    def _reset_indomaret_v2_upload():
+        _reset_indomaret_v2_result()
+        st.session_state["indo_v2_fmss_verified"] = False
+        st.session_state["indo_v2_source_verified"] = False
+
+    if st.session_state.get("indomaret_result") and st.session_state.indomaret_result.get("engine_version") != INDOMARET_ENGINE_VERSION:
+        _reset_indomaret_v2_upload()
+        st.info("Engine INDOMARET V2 diperbarui. Jalankan croscek ulang.")
+
     col1, col2 = st.columns(2)
-
     with col1:
-        st.markdown("### 🏪 Source INDOMARET")
-        file_bnk_general = st.file_uploader(
-            "Upload file transaksi INDOMARET",
-            type=["csv", "xlsx"],
-            key="source_indomaret"
-        )
-
-    with col2:
         st.markdown("### 📄 FMSS")
         file_int = st.file_uploader(
-            "Upload data deposit FMSS",
-            type=["csv", "xlsx"],
-            key="fmss_indomaret"
+            "Upload data deposit FMSS (D; tambahkan D+1 bila diperlukan)",
+            type=["csv", "xlsx"], accept_multiple_files=True,
+            key="fmss_indomaret_v2", on_change=_reset_indomaret_v2_upload
         )
-
+        st.caption("Satu file gabungan atau beberapa file. D+1 hanya search pool kecuali tanggal tersebut ada di source target.")
+    with col2:
+        st.markdown("### 🏪 INDOMARET")
+        file_bnk_general = st.file_uploader(
+            "Upload file transaksi INDOMARET (tanggal target)",
+            type=["csv", "xlsx"], key="source_indomaret_v2", on_change=_reset_indomaret_v2_upload
+        )
+        st.caption("Tanggal transaksi sukses source menentukan periode rekonsiliasi, bukan tanggal export.")
+    with st.expander("Konfirmasi coverage (opsional, hanya bila sudah diverifikasi)"):
+        indomaret_fmss_verified = st.checkbox("PIC telah memastikan FMSS mencakup seluruh tanggal target historical DAN D+1 (hari penuh, termasuk hari tanpa transaksi).",key="indo_v2_fmss_verified",on_change=_reset_indomaret_v2_result)
+        indomaret_source_verified = st.checkbox("PIC telah memastikan source mencakup tanggal target historical DAN D-1 (termasuk verifikasi carryover).",key="indo_v2_source_verified",on_change=_reset_indomaret_v2_result)
+        st.caption("Jangan centang berdasarkan tanggal export saja. H0 tetap provisional. Tanpa verifikasi, unmatched tetap muncul sebagai pending/review.")
     file_bnk_57888 = None
     file_bnk_57708 = None
 
@@ -11319,7 +11418,9 @@ if can_process:
                 with st.spinner("Sedang memproses rekonsiliasi INDOMARET..."):
                     result = reconcile_indomaret(
                         source_file=file_bnk_general,
-                        fmss_file=file_int
+                        fmss_file=file_int,
+                        fmss_coverage_verified=indomaret_fmss_verified,
+                        source_coverage_verified=indomaret_source_verified
                     )
                     st.session_state.indomaret_result = result
                     st.session_state.recon_dates = result.get("recon_dates", [])
