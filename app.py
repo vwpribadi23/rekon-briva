@@ -8745,7 +8745,7 @@ def render_indomaret_dashboard():
         return
     summary = result["summary"]
     st.divider(); st.subheader("🎯 Ringkasan Rekonsiliasi INDOMARET")
-    st.caption(f"Periode target (tanggal source): **{safe_date_string(result['recon_dates'])}** · {result['recon_mode']} · V2")
+    st.caption(f"Periode target (tanggal source): **{safe_date_string(result['recon_dates'])}** · {result['recon_mode']} · V2.1")
     if result["recon_mode"] in {"H0","MIXED"}:
         st.info("Tanggal berjalan dinilai per tanggal (H0/provisional). Tanggal sebelumnya tidak otomatis dianggap memiliki coverage lengkap.")
     a,b,c,d = st.columns(4)
@@ -8758,8 +8758,8 @@ def render_indomaret_dashboard():
     if pf or ps:
         st.warning("Rekonsiliasi belum final. Unmatched tetap perlu ditindaklanjuti; status pending bukan bukti transaksi sudah masuk atau alasan menunda eskalasi.")
         p1,p2=st.columns(2)
-        p1.metric("INDOMARET Only — Pending Verification",f"{pf:,} Trx"); p1.caption(format_rupiah(summary['pending_fmss_nominal']))
-        p2.metric("FMSS Only — Pending Verification",f"{ps:,} Trx"); p2.caption(format_rupiah(summary['pending_source_nominal']))
+        p1.metric("FMSS Only — Pending Verification",f"{ps:,} Trx"); p1.caption(format_rupiah(summary['pending_source_nominal']))
+        p2.metric("INDOMARET Only — Pending Verification",f"{pf:,} Trx"); p2.caption(format_rupiah(summary['pending_fmss_nominal']))
         if pf:
             st.info("Historical: tambahkan FMSS D+1 bila bukti belum tersedia. H0: perbarui snapshot FMSS. Jika transaksi tetap belum ditemukan, investigasi dan eskalasi sesuai SOP.")
         if ps:
@@ -8803,16 +8803,48 @@ def render_indomaret_dashboard():
     fmss_cols=["FMSS_PAYMENT_REF","FMSS_TRANSACTION_ID","FMSS_NOMINAL","FMSS_DATETIME","FMSS_ID_DEPOSIT","STATUS_MATCH","AGE_SECONDS","ACTION_REQUIRED","PENDING_REASON"]
     with st.expander(f"✅ Lihat Matched Detail ({summary['matched_count']:,})"):
         show_frame(result['df_matched'],["SOURCE_PAYMENT_REF","SOURCE_TRANSACTION_ID","NOMINAL_ASLI","_TANGGAL_DT","MATCH_FMSS_DATETIME","POSTING_LATENCY_SECONDS","PERFORMANCE_CLASS","BATCH_ID","FMSS_ID_DEPOSIT","FMSS_ID_OUTLET","MATCH_METHOD","MATCH_CONFIDENCE","DATE_RELATION"])
+    # V2.1 UI only: confirmed and pending stay in their own source column.
     col1,col2=st.columns(2)
     with col1:
-        st.subheader("🚨 Issue FMSS (FMSS Only)")
-        if result['df_issue_fmss'].empty: st.caption("Tidak ada Issue FMSS terkonfirmasi dalam scope; cek pending/review.")
-        else: show_frame(result['df_issue_fmss'],fmss_cols)
+        with st.container(border=True):
+            st.subheader("🚨 Issue FMSS (FMSS Only)")
+            st.caption("Ada di FMSS, belum ditemukan di INDOMARET.")
+            c1,c2=st.columns(2)
+            c1.metric("Confirmed", f"{summary['issue_fmss_count']:,} Trx")
+            c2.metric("Pending", f"{ps:,} Trx")
+            st.markdown("**Confirmed Issue FMSS**")
+            if result['df_issue_fmss'].empty:
+                st.caption("Tidak ada Issue FMSS terkonfirmasi dalam scope; cek pending/review.")
+            else:
+                show_frame(result['df_issue_fmss'],fmss_cols)
+            st.divider()
+            if not result['df_pending_source'].empty:
+                with st.expander(f"Pending FMSS Only — verifikasi INDOMARET ({len(result['df_pending_source']):,})", expanded=True):
+                    st.caption(format_rupiah(summary['pending_source_nominal']))
+                    show_frame(result['df_pending_source'],fmss_cols)
+            else:
+                st.caption("Tidak ada Pending FMSS Only.")
     with col2:
-        st.subheader("🚨 Issue INDOMARET (INDOMARET Only)")
-        if result['df_issue_source'].empty: st.caption("Tidak ada Issue INDOMARET terkonfirmasi dalam scope; cek pending/review.")
-        else: show_frame(result['df_issue_source'],source_cols)
-    for label,key,cols in [("Pending INDOMARET Only — verifikasi FMSS","df_pending_fmss",source_cols),("Pending FMSS Only — verifikasi INDOMARET","df_pending_source",fmss_cols),("FMSS D+1 di luar scope","df_outside_target",fmss_cols),("Nominal Mismatch","df_nominal_mismatch",None),("Reference Conflict","df_reference_conflict",None),("Ambiguous","df_ambiguous",None),("Invalid Source","df_invalid_source",None),("Invalid FMSS","df_invalid_fmss",None)]:
+        with st.container(border=True):
+            st.subheader("🚨 Issue INDOMARET (INDOMARET Only)")
+            st.caption("Ada di INDOMARET, belum ditemukan di FMSS.")
+            c1,c2=st.columns(2)
+            c1.metric("Confirmed", f"{summary['issue_source_count']:,} Trx")
+            c2.metric("Pending", f"{pf:,} Trx")
+            st.markdown("**Confirmed Issue INDOMARET**")
+            if result['df_issue_source'].empty:
+                st.caption("Tidak ada Issue INDOMARET terkonfirmasi dalam scope; cek pending/review.")
+            else:
+                show_frame(result['df_issue_source'],source_cols)
+            st.divider()
+            if not result['df_pending_fmss'].empty:
+                with st.expander(f"Pending INDOMARET Only — verifikasi FMSS ({len(result['df_pending_fmss']):,})", expanded=True):
+                    st.caption(format_rupiah(summary['pending_fmss_nominal']))
+                    show_frame(result['df_pending_fmss'],source_cols)
+            else:
+                st.caption("Tidak ada Pending INDOMARET Only.")
+    # Other review tables retain their existing full-width layout.
+    for label,key,cols in [("FMSS D+1 di luar scope","df_outside_target",fmss_cols),("Nominal Mismatch","df_nominal_mismatch",None),("Reference Conflict","df_reference_conflict",None),("Ambiguous","df_ambiguous",None),("Invalid Source","df_invalid_source",None),("Invalid FMSS","df_invalid_fmss",None)]:
         frame=result[key]
         if not frame.empty:
             with st.expander(f"{label} ({len(frame):,})",expanded=key.startswith('df_pending')): show_frame(frame,cols)
