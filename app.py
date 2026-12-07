@@ -11362,60 +11362,137 @@ def _mua_export(result):
 
 
 def render_muamalatva_dashboard(result):
-    s=result['summary']; st.divider(); st.subheader('🎯 Ringkasan Rekonsiliasi MUAMALATVA')
-    st.caption(f"Periode efektif: {s['TARGET_DATES']} · {s['MODE']} · V{MUAMALAT_ENGINE_VERSION}")
-    a,b,c,d=st.columns(4)
-    a.metric('✅ Matched',f"{s['MATCHED']:,} Trx"); a.caption(f"{s['UNIQUE_MATCHED']} unique · {s['BALANCED_GROUP_MATCHED']} group balanced")
-    b.metric('⚠️ Issue FMSS',f"{s['ISSUE_FMSS']} Trx"); b.caption('FMSS Only — confirmed · '+format_rupiah(s['ISSUE_FMSS_NOMINAL']))
-    c.metric('⚠️ Issue Bank',f"{s['ISSUE_BANK']} Trx"); c.caption('Bank Only — confirmed · '+format_rupiah(s['ISSUE_BANK_NOMINAL']))
-    d.metric('Critical Review',f"{s['REVIEW_RECORDS']} Record"); d.caption('Termasuk review file/identitas/kelompok')
-    p,q=st.columns(2)
-    p.metric('FMSS Only — Pending',s['PENDING_FMSS_ONLY']); p.caption(format_rupiah(s['PENDING_FMSS_NOMINAL'])); q.metric('Bank Only — Pending',s['PENDING_BANK_ONLY']); q.caption(format_rupiah(s['PENDING_BANK_NOMINAL']))
-    if s['OUTSIDE_CARRYOVER']:
-        st.warning(f"{s['OUTSIDE_CARRYOVER']} Bank FASTPAY di luar target ({format_rupiah(s['OUTSIDE_CARRYOVER_NOMINAL'])}) perlu verifikasi FMSS tanggal efektif sebelumnya. Lihat detail Bank di kanan.")
-    if s['MODE'] in ('H0','MIXED'): st.info('Tanggal berjalan provisional; tidak tersedia jam mutasi Bank untuk menentukan freshness intraday.')
-    if not s['BANK_INTEGRITY_OK']: st.warning('Integritas/coverage Bank belum dapat dipastikan; cek audit file. Unmatched tidak dikonfirmasi otomatis.')
-    if s['PENDING_FMSS_ONLY'] or s['PENDING_BANK_ONLY'] or s['REVIEW_RECORDS'] or s['OUTSIDE_CARRYOVER'] or not s['BANK_INTEGRITY_OK']:
-        st.warning('Rekonsiliasi belum final. Tindak lanjuti seluruh pending/review sesuai SLA Ops; 0 confirmed issue bukan berarti seluruh data telah terverifikasi.')
-    a,b=st.columns(2)
-    for col,label,denom in [(a,'Match Rate FMSS (valid dalam target)',s['FMSS_TARGET_VALID']),(b,'Match Rate Bank (valid dalam target)',s['BANK_TARGET_VALID'])]:
-        col.metric(label,f"{s['MATCHED']/denom*100:.2f}%" if denom else 'N/A')
-    st.markdown('**📅 Date Alignment Analysis — bukan kecepatan posting**')
-    a,b=st.columns(2); a.metric('Same-day recording',s['SAME_DAY']); b.metric('Cross-day recording',s['CROSS_DAY'])
-    st.caption('Perbandingan tanggal efektif/FMSS dengan tanggal pencatatan Bank. Jam mutasi tidak tersedia; Posting Performance tidak dihitung.')
-    st.dataframe(pd.DataFrame(result['daily']),use_container_width=True,hide_index=True)
-    st.markdown('**💰 Ringkasan Nominal**')
-    a,b,c,d=st.columns(4); a.metric('Matched FMSS',format_rupiah(s['FMSS_MATCHED'])); b.metric('Matched Bank',format_rupiah(s['BANK_MATCHED'])); c.metric('Fee matched',format_rupiah(s['FEE_MATCHED'])); d.metric('Selisih matched',format_rupiah(s['MATCHED_DIFFERENCE']))
-    with st.expander('Bank File Integrity & Coverage',expanded=not s['BANK_INTEGRITY_OK']):
-        st.dataframe(pd.DataFrame(result['integrity']),use_container_width=True,hide_index=True)
-        if result['continuity']: st.dataframe(pd.DataFrame(result['continuity']),use_container_width=True,hide_index=True)
-        st.caption('Saldo internal konsisten tidak membuktikan seluruh periode tersedia. Tidak ada hardcode weekend/cutoff.')
-    def show_rows(title,rows,amount_field=None):
-        if not rows:
-            st.caption(f'{title}: tidak ada.'); return
-        with st.expander(f'{title} ({len(rows):,})',expanded=True):
-            if amount_field: st.caption(format_rupiah(_mua_sum(rows,amount_field)))
-            st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
-    a,b=st.columns(2)
-    with a:
-        st.subheader('🚨 Issue FMSS (FMSS Only)'); st.caption('Ada di FMSS, belum ditemukan di Bank.')
-        show_rows('Confirmed Issue FMSS',result['issue_fmss'],'FMSS_NOMINAL')
-        show_rows('Pending FMSS Only — verifikasi Bank',result['pending_fmss'],'FMSS_NOMINAL')
-        show_rows('FMSS di luar target',result['outside_fmss'],'FMSS_NOMINAL')
-    with b:
-        st.subheader('🚨 Issue Bank (Bank Only)'); st.caption('Ada di Bank, belum ditemukan di FMSS.')
-        show_rows('Confirmed Issue Bank',result['issue_bank'],'BANK_CREDIT')
-        show_rows('Pending Bank Only — verifikasi FMSS',result['pending_bank'],'BANK_CREDIT')
-        show_rows('Bank di luar target / carryover',result['outside_bank'],'BANK_CREDIT')
-    show_rows('Critical Review',result['review'])
-    with st.expander(f"Matched — unique ({s['UNIQUE_MATCHED']})"):
-        st.dataframe(pd.DataFrame(result['matched']),use_container_width=True,hide_index=True)
-    if result['groups']:
-        with st.expander('Balanced Group / Group Discrepancy'):
-            st.caption('Tidak ada pairing individual buatan/FIFO. Grup tidak seimbang ditahan untuk review.')
-            st.dataframe(pd.DataFrame(result['groups']),use_container_width=True,hide_index=True)
-            st.dataframe(pd.DataFrame(result['group_details']),use_container_width=True,hide_index=True)
-    st.download_button('📥 Download Audit MUAMALATVA (.xlsx)',data=_mua_export(result),file_name=f"Audit_MUAMALATVA_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',use_container_width=True)
+    """MUAMALATVA V1.1: presentation only; reconciliation and audit data unchanged."""
+    s = result['summary']
+    pending = s['PENDING_FMSS_ONLY'] + s['PENDING_BANK_ONLY']
+    issues = s['ISSUE_FMSS'] + s['ISSUE_BANK']
+    review = s['REVIEW_RECORDS']
+    outside_bank, outside_fmss = result['outside_bank'], result['outside_fmss']
+    carryover = [r for r in outside_bank if r['STATUS_MATCH'] == 'OUTSIDE_TARGET_PENDING_CROSS_DAY']
+    other_bank = [r for r in outside_bank if r['STATUS_MATCH'] != 'OUTSIDE_TARGET_PENDING_CROSS_DAY']
+    provisional = s['MODE'] in ('H0', 'MIXED')
+    historical = [r for r in result['daily'] if r['MODE'] == 'HISTORICAL']
+    coverage_unverified = any(not r['BANK_COVERAGE_VERIFIED'] or not r['FMSS_COVERAGE_VERIFIED'] for r in historical)
+
+    st.divider()
+    st.subheader('🎯 Rekonsiliasi MUAMALATVA')
+    st.caption(f"Periode efektif: {s['TARGET_DATES']} · {s['MODE']} · V1.1 (UI)")
+    a, b, c, d = st.columns(4)
+    a.metric('✅ Matched', f"{s['MATCHED']:,} Trx")
+    b.metric('Issue FMSS', f"{s['ISSUE_FMSS']:,} Trx")
+    c.metric('Issue Bank', f"{s['ISSUE_BANK']:,} Trx")
+    d.metric('Pending', f'{pending:,} Trx')
+
+    # One primary status; keep critical findings visible even when the four KPIs are zero.
+    if issues or pending or review or not s['BANK_INTEGRITY_OK']:
+        reasons = []
+        if issues: reasons.append(f'{issues:,} issue terkonfirmasi')
+        if pending: reasons.append(f'{pending:,} transaksi pending')
+        if review: reasons.append(f'{review:,} record Critical Review')
+        if not s['BANK_INTEGRITY_OK']: reasons.append('integritas/coverage Bank belum dapat dipastikan')
+        message = 'Perlu tindak lanjut: ' + '; '.join(reasons) + '. Tindak lanjuti sesuai SLA Ops.'
+        if review or issues: st.error(message)
+        else: st.warning(message)
+    elif s['MATCHED'] and s['MATCHED'] == s['BANK_TARGET_VALID'] == s['FMSS_TARGET_VALID']:
+        st.success('Seluruh transaksi valid yang tersedia dalam target berhasil matched.')
+    else:
+        st.info('Tidak ada transaksi valid dalam target; hasil ini bukan bukti bahwa kedua sumber lengkap.')
+    notes = []
+    if provisional: notes.append('H0 masih provisional')
+    if coverage_unverified: notes.append('coverage historical belum dikonfirmasi')
+    if notes: st.caption(' · '.join(notes) + '. Match rate bukan bukti kelengkapan data.')
+
+    st.markdown('**💰 Ringkasan Nominal Matched**')
+    a, b, c, d = st.columns(4)
+    a.metric('FMSS', format_rupiah(s['FMSS_MATCHED']))
+    b.metric('Bank', format_rupiah(s['BANK_MATCHED']))
+    c.metric('Admin', format_rupiah(s['FEE_MATCHED']))
+    d.metric('Selisih', format_rupiah(s['MATCHED_DIFFERENCE']))
+    st.markdown(f"**📅 Date Alignment:** Same-day **{s['SAME_DAY']:,} Trx** · Cross-day **{s['CROSS_DAY']:,} Trx**")
+    st.caption('Tanggal pencatatan Bank, bukan kecepatan posting.')
+
+    def show_rows(title, rows, amount_field=None, expanded=True):
+        if not rows: return
+        with st.expander(f'{title} ({len(rows):,})', expanded=expanded):
+            if amount_field: st.caption(format_rupiah(_mua_sum(rows, amount_field)))
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    if issues or pending:
+        st.divider()
+        a, b = st.columns(2)
+        with a:
+            st.markdown('**🚨 Issue FMSS (FMSS Only)**')
+            show_rows('Confirmed Issue FMSS', result['issue_fmss'], 'FMSS_NOMINAL')
+            show_rows('Pending FMSS Only — verifikasi Bank', result['pending_fmss'], 'FMSS_NOMINAL')
+            if not (result['issue_fmss'] or result['pending_fmss']): st.caption('Tidak ada issue atau pending.')
+        with b:
+            st.markdown('**🚨 Issue Bank (Bank Only)**')
+            show_rows('Confirmed Issue Bank', result['issue_bank'], 'BANK_CREDIT')
+            show_rows('Pending Bank Only — verifikasi FMSS', result['pending_bank'], 'BANK_CREDIT')
+            if not (result['issue_bank'] or result['pending_bank']): st.caption('Tidak ada issue atau pending.')
+    show_rows('Critical Review', result['review'])
+
+    if s['MATCHED']:
+        with st.expander(f"Lihat Matched Detail ({s['MATCHED']:,} Trx)", expanded=False):
+            st.caption(f"{s['UNIQUE_MATCHED']:,} unique · {s['BALANCED_GROUP_MATCHED']:,} group balanced")
+            if result['matched']:
+                st.dataframe(pd.DataFrame(result['matched']), use_container_width=True, hide_index=True)
+            balanced = [g for g in result['groups'] if g['STATUS_MATCH'] == 'MATCHED_GROUP_BALANCED']
+            if balanced:
+                st.markdown('**Balanced Group Match**')
+                st.caption('Jumlah dan nominal kelompok cocok; pasangan individual tidak ditetapkan.')
+                st.dataframe(pd.DataFrame(balanced), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(result['group_details']), use_container_width=True, hide_index=True)
+
+    # Prior-date candidates still require action, even though outside the target KPI.
+    if carryover:
+        dates = ', '.join(sorted({r['EFFECTIVE_DATE'] for r in carryover}))
+        st.warning(f"Di luar target: {len(carryover):,} kandidat carryover Bank ({format_rupiah(_mua_sum(carryover, 'BANK_CREDIT'))}). Tambahkan FMSS tanggal {dates} dan pilih tanggal efektif tersebut untuk verifikasi sesuai SLA Ops.")
+    if outside_bank or outside_fmss:
+        outside_labels = []
+        if outside_bank: outside_labels.append(f"Bank {len(outside_bank):,} Trx - {format_rupiah(_mua_sum(outside_bank, 'BANK_CREDIT'))}")
+        if outside_fmss: outside_labels.append(f"FMSS {len(outside_fmss):,} Trx - {format_rupiah(_mua_sum(outside_fmss, 'FMSS_NOMINAL'))}")
+        with st.expander('Di luar periode target: ' + ' | '.join(outside_labels), expanded=False):
+            st.caption('Tidak dihitung sebagai issue atau pending dalam target. Kandidat carryover tetap perlu diverifikasi.')
+            for label, rows, field, date_field in [
+                ('Bank — di luar target', other_bank, 'BANK_CREDIT', 'EFFECTIVE_DATE'),
+                ('Bank — kandidat carryover belum terverifikasi', carryover, 'BANK_CREDIT', 'EFFECTIVE_DATE'),
+                ('FMSS — di luar target', outside_fmss, 'FMSS_NOMINAL', 'FMSS_DATE'),
+            ]:
+                if not rows: continue
+                st.markdown(f'**{label}: {len(rows):,} Trx · {format_rupiah(_mua_sum(rows, field))}**')
+                by_date = defaultdict(list)
+                for r in rows: by_date[r[date_field]].append(r)
+                st.dataframe(pd.DataFrame([{'Tanggal efektif / FMSS': date, 'Jumlah': len(rs), 'Nominal': _mua_sum(rs, field)} for date, rs in sorted(by_date.items())]), use_container_width=True, hide_index=True)
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    with st.expander('Informasi Teknis & File Integrity', expanded=False):
+        a, b = st.columns(2)
+        for col, label, denom in [(a, 'Match Rate FMSS (valid dalam target)', s['FMSS_TARGET_VALID']), (b, 'Match Rate Bank (valid dalam target)', s['BANK_TARGET_VALID'])]:
+            col.metric(label, f"{s['MATCHED']/denom*100:.2f}%" if denom else 'N/A')
+        st.caption(f"Critical Review: {review:,} record · Unique: {s['UNIQUE_MATCHED']:,} · Balanced group: {s['BALANCED_GROUP_MATCHED']:,}")
+        st.caption('Jam mutasi Bank tidak tersedia; Posting Performance tidak dihitung.')
+        st.markdown('**Coverage per tanggal efektif**')
+        st.dataframe(pd.DataFrame(result['daily']), use_container_width=True, hide_index=True)
+        st.markdown('**Bank File Integrity**')
+        if result['integrity']:
+            st.dataframe(pd.DataFrame(result['integrity']), use_container_width=True, hide_index=True)
+        else: st.caption('File Bank belum tersedia.')
+        if result['continuity']:
+            st.dataframe(pd.DataFrame(result['continuity']), use_container_width=True, hide_index=True)
+        st.caption('Saldo internal konsisten tidak membuktikan seluruh periode tersedia.')
+        if result['fmss_files']:
+            st.markdown('**Metadata file FMSS**')
+            st.dataframe(pd.DataFrame(result['fmss_files']), use_container_width=True, hide_index=True)
+        if result['overlap']:
+            st.markdown('**Overlap yang telah dideduplikasi**')
+            st.dataframe(pd.DataFrame(result['overlap']), use_container_width=True, hide_index=True)
+        discrepancies = [g for g in result['groups'] if g['STATUS_MATCH'] != 'MATCHED_GROUP_BALANCED']
+        if discrepancies:
+            st.markdown('**Group Discrepancy**')
+            st.dataframe(pd.DataFrame(discrepancies), use_container_width=True, hide_index=True)
+
+    st.download_button('📥 Download Audit MUAMALATVA (.xlsx)', data=_mua_export(result), file_name=f"Audit_MUAMALATVA_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx", mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', use_container_width=True)
 
 
 def run_muamalatva_ui():
