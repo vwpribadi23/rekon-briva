@@ -11038,6 +11038,437 @@ def render_britiket_dashboard():
 
 
 # ============================================================
+# MUAMALATVA V1 — independent reconciliation (no VA pipeline changes)
+# ============================================================
+from decimal import Decimal, InvalidOperation
+
+MUAMALAT_ENGINE_VERSION = "1.0.0"
+MUAMALAT_FEE = Decimal('2000')
+_MUA_BANK_COLS = ['Nomor Referensi','Tgl Transaksi','Tgl Efektif','Debit','Kredit','Saldo','Keterangan']
+_MUA_FMSS_COLS = ['id_deposit','id_outlet','tanggal_transfer','keterangan','nominal','status']
+
+
+def _mua_amount(value, blank_zero=False):
+    s = str(value).strip()
+    if not s and blank_zero:
+        return Decimal(0)
+    # Export sample uses ungrouped decimals with dot decimal separator.
+    if not re.fullmatch(r'[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?', s):
+        raise ValueError(f'Nominal tidak valid: {s!r}')
+    n = Decimal(s.replace(',', ''))
+    if not n.is_finite():
+        raise ValueError('Nominal tidak finite')
+    return n
+
+
+def _mua_number(n):
+    return int(n) if n == n.to_integral_value() else float(n)
+
+
+def _mua_sum(records, field):
+    return _mua_number(sum((Decimal(str(r.get(field,0))) for r in records),Decimal(0)))
+
+
+def _mua_date(s):
+    for fmt in ('%d-%b-%Y','%d-%m-%Y','%Y-%m-%d','%d/%m/%Y'):
+        try:
+            return datetime.strptime(str(s).strip(), fmt).date().isoformat()
+        except ValueError:
+            pass
+    raise ValueError(f'Tanggal tidak valid: {s!r}')
+
+
+def _mua_read_csv(file):
+    name = str(getattr(file,'name','CSV'))
+    file.seek(0)
+    raw = file.read()
+    file.seek(0)
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            text = raw.decode('cp1252')
+    else:
+        text = str(raw)
+    # Both supplied formats use commas, CR/LF or CR and optional trailing empty fields.
+    rows = list(csv.reader(io.StringIO(text, newline=''), strict=True, skipinitialspace=True))
+    return name, [(i+1,[v.strip() for v in r]) for i,r in enumerate(rows) if any(v.strip() for v in r)]
+
+
+def _mua_table(rows, required, name):
+    for pos,(_,r) in enumerate(rows):
+        hdr = [v.lower() for v in r]
+        if set(x.lower() for x in required).issubset(hdr):
+            if len(set(x for x in hdr if x)) != len([x for x in hdr if x]):
+                raise ValueError(f'{name}: header duplikat')
+            records=[]
+            for line,values in rows[pos+1:]:
+                if len(values)>len(hdr) and any(values[len(hdr):]):
+                    raise ValueError(f'{name}: kolom ekstra pada baris {line}')
+                if len(values)<len(hdr) and any(hdr[len(values):]):
+                    raise ValueError(f'{name}: kolom kurang pada baris {line}')
+                records.append((line,{k:v for k,v in zip(hdr,values) if k}))
+            return rows[:pos],records
+    raise ValueError(f'{name}: header tidak dikenali; gunakan format ekspor yang benar, bukan file kosong/rusak.')
+
+
+def _mua_bank_file(file):
+    name, rows = _mua_read_csv(file)
+    meta_rows, data = _mua_table(rows,_MUA_BANK_COLS,name)
+    meta = {r[0].lower():r[1] for _,r in meta_rows if len(r)>=2}
+    if not any(r[0].upper()=='ACCOUNT STATEMENT' for _,r in meta_rows):
+        raise ValueError(f'{name}: bukan ACCOUNT STATEMENT Muamalat yang didukung.')
+    if meta.get('currency','').upper()!='IDR' or not meta.get('account no'):
+        raise ValueError(f'{name}: rekening atau mata uang IDR tidak valid.')
+    period = meta.get('period','')
+    period_dates = [_mua_date(x) for x in re.findall(r'\d{2}-[A-Za-z]{3}-\d{4}',period)]
+    if not period_dates:
+        raise ValueError(f'{name}: metadata Period tidak dapat dibaca.')
+    if len(period_dates)>2 or period_dates!=sorted(period_dates):
+        raise ValueError(f'{name}: periode tidak valid.')
+    all_rows=[]; review=[]; bank=[]; breaks=[]; prev=None; opening=None
+    for line,r in data:
+        try:
+            debit=_mua_amount(r['debit'],True); credit=_mua_amount(r['kredit'],True); balance=_mua_amount(r['saldo'])
+            posting=_mua_date(r['tgl transaksi']); effective=_mua_date(r['tgl efektif'])
+            if min(debit,credit)<0 or (debit>0 and credit>0):
+                raise ValueError('debit/kredit tidak valid')
+        except (ValueError,InvalidOperation,KeyError) as e:
+            raise ValueError(f'{name}: baris {line}, {e}') from e
+        if opening is None:
+            opening=balance-credit+debit
+        if prev is not None and prev+credit-debit!=balance:
+            breaks.append(line)
+        prev=balance
+        desc=r['keterangan']; ref=r['nomor referensi'].strip()
+        rec={'BANK_REFERENCE':ref,'BANK_TRANSACTION_DATE':posting,'EFFECTIVE_DATE':effective,
+             'BANK_CREDIT':_mua_number(credit),'BANK_DEBIT':_mua_number(debit),'BANK_BALANCE':_mua_number(balance),
+             'BANK_DESCRIPTION':desc,'BANK_FILE':name,'BANK_ROW':line,'ACCOUNT_NO':meta['account no']}
+        all_rows.append(rec)
+        if not re.search(r'FASTPAY',desc,re.I):
+            continue
+        va=re.search(r'\bVA\s*:\s*(\d+)\b',desc,re.I)
+        outlet=re.search(r'\bTOPUP\s+(FA\d+)\b',desc,re.I)
+        rec=dict(rec,KODE_VA=va.group(1) if va else '',ID_OUTLET=outlet.group(1).upper() if outlet else '')
+        if not ref or not va or not outlet or debit!=0 or credit<=MUAMALAT_FEE or effective>posting:
+            review.append(dict(rec,SIDE='BANK',STATUS_MATCH='BANK_FORMAT_OR_DEBIT_REVIEW'))
+        else:
+            bank.append(dict(rec,EXPECTED_FMSS=_mua_number(credit-MUAMALAT_FEE)))
+    outside=[r['BANK_ROW'] for r in all_rows if not period_dates[0]<=r['BANK_TRANSACTION_DATE']<=period_dates[-1]]
+    refs=[r['BANK_REFERENCE'] for r in all_rows]
+    duplicate_all=len(refs)-len(set(refs))
+    integrity={'FILE':name,'ACCOUNT_NO':meta['account no'],'ACCOUNT_NAME':meta.get('account name',''),
+        'PERIOD':period,'PERIOD_START':period_dates[0],'PERIOD_END':period_dates[-1],
+        'ROWS':len(all_rows),'FASTPAY_ROWS':len(bank)+len(review),'BALANCE_CHECKS':max(0,len(all_rows)-1),
+        'BALANCE_BREAKS':len(breaks),'BALANCE_BREAK_ROWS':', '.join(map(str,breaks)),
+        'DUPLICATE_REFERENCE_ROWS':duplicate_all,'MISSING_REFERENCE_ROWS':sum(not x for x in refs),
+        'OUTSIDE_REPORT_PERIOD':len(outside),'OPENING_BALANCE':_mua_number(opening) if opening is not None else None,
+        'CLOSING_BALANCE':_mua_number(prev) if prev is not None else None,
+        'INTEGRITY_OK':not (breaks or duplicate_all or outside or any(not x for x in refs)),
+        'EFFECTIVE_DATES_ALL':', '.join(sorted({r['EFFECTIVE_DATE'] for r in all_rows})),
+        'EFFECTIVE_DATES_FASTPAY':', '.join(sorted({r['EFFECTIVE_DATE'] for r in bank+review}))}
+    return bank,review,integrity,all_rows
+
+
+def _mua_fmss_file(file):
+    name=str(getattr(file,'name','FMSS'))
+    if name.lower().endswith('.xlsx'):
+        # VA is extracted from text description, never from Excel numeric VA cells.
+        file.seek(0); df=pd.read_excel(file,dtype=str,keep_default_na=False); file.seek(0)
+        rows=[(1,[str(c).strip() for c in df.columns])]+[(i+2,[str(v).strip() for v in r]) for i,r in enumerate(df.itertuples(index=False,name=None))]
+    else:
+        name,rows=_mua_read_csv(file)
+    _,data=_mua_table(rows,_MUA_FMSS_COLS,name)
+    out=[]; review=[]; observed=set(); scope=0
+    for line,r in data:
+        desc=r['keterangan']; status=r['status'].upper()
+        if not re.search(r'\bVA\s+MUAMALAT\b',desc,re.I):
+            continue
+        if status!='SUKSES':
+            if status not in ('GAGAL','FAILED','FAIL','CANCELLED','CANCELED'):
+                review.append({'SIDE':'FMSS','STATUS_MATCH':'FMSS_STATUS_REVIEW','FMSS_FILE':name,'FMSS_ROW':line,'FMSS_DESCRIPTION':desc,'FMSS_STATUS':status,'ID_DEPOSIT':r['id_deposit']})
+            continue
+        scope+=1
+        rec={'ID_DEPOSIT':r['id_deposit'],'ID_OUTLET':r['id_outlet'].upper(),'FMSS_DESCRIPTION':desc,'FMSS_FILE':name,'FMSS_ROW':line}
+        try:
+            dt=pd.Timestamp(r['tanggal_transfer'])
+            if pd.isna(dt): raise ValueError('tanggal_transfer kosong')
+            if dt.tzinfo is not None: dt=dt.tz_convert('Asia/Jakarta').tz_localize(None)
+            date=dt.date().isoformat(); observed.add(date)
+            va=re.search(r'\bVA\s+MUAMALAT\s*=\s*(\d+)\b',desc,re.I)
+            outlet=re.search(r'\breff_number\s*=\s*(FA\d+)\b',desc,re.I)
+            tid=re.search(r'\btransaction_id\s*=\s*(\d+)\b',desc,re.I)
+            n=_mua_amount(r['nominal'])
+            rec.update(FMSS_DATE=date,FMSS_DATETIME=dt,FMSS_NOMINAL=_mua_number(n),EXPECTED_BANK=_mua_number(n+MUAMALAT_FEE),KODE_VA=va.group(1) if va else '',FMSS_TRANSACTION_ID=tid.group(1) if tid else '')
+            if not va or not outlet or not rec['ID_DEPOSIT'] or not tid or outlet.group(1).upper()!=rec['ID_OUTLET'] or n<=0:
+                raise ValueError('VA/outlet/reference/nominal tidak valid atau konflik')
+            out.append(rec)
+        except (ValueError,TypeError,InvalidOperation,OverflowError) as e:
+            review.append(dict(rec,SIDE='FMSS',STATUS_MATCH='FMSS_FORMAT_REVIEW',REASON=str(e)))
+    return out,review,{'FILE':name,'ROWS':len(data),'SUCCESS_MUAMALAT_ROWS':scope,'OBSERVED_DATES':', '.join(sorted(observed))},observed
+
+
+def _mua_dedupe(records, idfield, fields, filefield, side):
+    groups=defaultdict(list)
+    for r in records: groups[r[idfield]].append(r)
+    valid=[]; review=[]; overlaps=[]
+    for ident,group in groups.items():
+        sigs={tuple(str(r.get(k,'')) for k in fields) for r in group}
+        # Repeated identity in same uploaded filename is suspicious, even if identical.
+        if len(sigs)>1 or len({r[filefield] for r in group})!=len(group):
+            review.extend(dict(r,SIDE=side,STATUS_MATCH='DUPLICATE_ID_CONFLICT') for r in group)
+        else:
+            valid.append(group[0]); overlaps.extend(dict(r,SIDE=side,STATUS_MATCH='OVERLAP_DEDUPED') for r in group[1:])
+    return valid,review,overlaps
+
+
+def prepare_muamalat_inputs(bank_files, fmss_files):
+    bank=[]; fmss=[]; review=[]; integrity=[]; bank_raw=[]; fmss_meta=[]; observed=set()
+    # Identical uploaded bytes are deduplicated before parsing (even different filenames).
+    def unique_files(files):
+        seen=set()
+        for f in files or []:
+            f.seek(0); raw=f.read(); f.seek(0)
+            digest=hashlib.sha256(raw if isinstance(raw,bytes) else raw.encode()).hexdigest()
+            if digest not in seen:
+                seen.add(digest); yield f
+    for f in unique_files(bank_files):
+        b,r,m,a=_mua_bank_file(f); bank.extend(b); review.extend(r); integrity.append(m); bank_raw.extend(a)
+    if len({m['ACCOUNT_NO'] for m in integrity})>1:
+        raise ValueError('File mutasi berasal dari rekening berbeda; jangan digabung.')
+    for f in unique_files(fmss_files):
+        a,r,m,d=_mua_fmss_file(f); fmss.extend(a); review.extend(r); fmss_meta.append(m); observed.update(d)
+    # Quarantine identity conflicts even when one occurrence is not a valid FASTPAY row.
+    raw_refs=defaultdict(list)
+    for r in bank_raw:
+        if r['BANK_REFERENCE']: raw_refs[r['BANK_REFERENCE']].append(r)
+    bad_refs=set()
+    for ref,rs in raw_refs.items():
+        sigs={tuple(str(r[k]) for k in ('BANK_TRANSACTION_DATE','EFFECTIVE_DATE','BANK_CREDIT','BANK_DEBIT','BANK_BALANCE','BANK_DESCRIPTION','ACCOUNT_NO')) for r in rs}
+        if len(sigs)>1 or len({r['BANK_FILE'] for r in rs})!=len(rs): bad_refs.add(ref)
+    review.extend(dict(r,SIDE='BANK',STATUS_MATCH='BANK_REFERENCE_CONFLICT') for r in bank if r['BANK_REFERENCE'] in bad_refs)
+    bank=[r for r in bank if r['BANK_REFERENCE'] not in bad_refs]
+    bad_deposits={str(r.get('ID_DEPOSIT','')) for r in review if r.get('SIDE')=='FMSS' and r.get('ID_DEPOSIT')}
+    review.extend(dict(r,SIDE='FMSS',STATUS_MATCH='FMSS_REFERENCE_CONFLICT_WITH_INVALID') for r in fmss if r['ID_DEPOSIT'] in bad_deposits)
+    fmss=[r for r in fmss if r['ID_DEPOSIT'] not in bad_deposits]
+    bank,r,ob=_mua_dedupe(bank,'BANK_REFERENCE',['KODE_VA','ID_OUTLET','BANK_TRANSACTION_DATE','EFFECTIVE_DATE','BANK_CREDIT','BANK_DEBIT','BANK_BALANCE','BANK_DESCRIPTION','ACCOUNT_NO'],'BANK_FILE','BANK'); review.extend(r)
+    fmss,r,of=_mua_dedupe(fmss,'ID_DEPOSIT',['KODE_VA','ID_OUTLET','FMSS_DATE','FMSS_DATETIME','FMSS_NOMINAL','FMSS_TRANSACTION_ID','FMSS_DESCRIPTION'],'FMSS_FILE','FMSS'); review.extend(r)
+    # A transaction ID appearing under multiple deposit IDs is not safe to auto-match.
+    tids=defaultdict(list)
+    for r in fmss: tids[r['FMSS_TRANSACTION_ID']].append(r)
+    bad={k for k,v in tids.items() if len(v)>1}
+    review.extend(dict(r,SIDE='FMSS',STATUS_MATCH='DUPLICATE_TRANSACTION_ID') for r in fmss if r['FMSS_TRANSACTION_ID'] in bad)
+    fmss=[r for r in fmss if r['FMSS_TRANSACTION_ID'] not in bad]
+    continuity=[]
+    ordered=sorted(integrity,key=lambda m:m['PERIOD_START'])
+    for a,b in zip(ordered,ordered[1:]):
+        if (datetime.fromisoformat(b['PERIOD_START'])-datetime.fromisoformat(a['PERIOD_END'])).days==1 and a['CLOSING_BALANCE'] is not None and b['OPENING_BALANCE'] is not None:
+            ok=Decimal(str(a['CLOSING_BALANCE']))==Decimal(str(b['OPENING_BALANCE']))
+            continuity.append({'PREVIOUS_FILE':a['FILE'],'NEXT_FILE':b['FILE'],'PREVIOUS_CLOSING':a['CLOSING_BALANCE'],'NEXT_OPENING':b['OPENING_BALANCE'],'CONTINUITY_OK':ok})
+    return {'bank':bank,'fmss':fmss,'review':review,'integrity':integrity,'bank_raw':bank_raw,'fmss_meta':fmss_meta,'observed':observed,'overlap':ob+of,'continuity':continuity}
+
+
+def reconcile_muamalatva(prepared, target_dates=None, bank_verified=(), fmss_verified=(), today=None):
+    today=today or datetime.now(ZoneInfo('Asia/Jakarta')).date().isoformat()
+    bank=prepared['bank']; fmss=prepared['fmss']; observed=prepared['observed']
+    targets=set(target_dates if target_dates is not None else (observed or {r['EFFECTIVE_DATE'] for r in bank}))
+    if not targets: raise ValueError('Pilih tanggal target; tidak ditemukan tanggal efektif/FMSS.')
+    if any(_mua_date(d)>today for d in targets): raise ValueError('Tanggal target tidak boleh di masa depan.')
+    integrity_ok=bool(prepared['integrity']) and all(m['INTEGRITY_OK'] for m in prepared['integrity']) and all(m['CONTINUITY_OK'] for m in prepared['continuity'])
+    clean=not prepared['review']
+    bg=defaultdict(list); fg=defaultdict(list)
+    for r in bank:
+        if r['EFFECTIVE_DATE'] in targets: bg[(r['EFFECTIVE_DATE'],r['KODE_VA'],r['ID_OUTLET'],Decimal(str(r['EXPECTED_FMSS'])))].append(r)
+    for r in fmss:
+        if r['FMSS_DATE'] in targets: fg[(r['FMSS_DATE'],r['KODE_VA'],r['ID_OUTLET'],Decimal(str(r['FMSS_NOMINAL'])))].append(r)
+    matched=[]; groups=[]; group_details=[]; review=list(prepared['review']); unmatched_b=[]; unmatched_f=[]
+    for i,key in enumerate(sorted(set(bg)|set(fg)),1):
+        bs=bg[key]; fs=fg[key]; gid=f'MUA-{i:05d}'
+        if len(bs)==len(fs)==1:
+            b,f=bs[0],fs[0]
+            matched.append(dict(b,**{k:v for k,v in f.items() if k not in ('KODE_VA','ID_OUTLET')},MATCH_GROUP=gid,MATCH_METHOD='UNIQUE_EXACT',STATUS_MATCH='MATCHED',DATE_RELATION='SAME_DAY' if b['BANK_TRANSACTION_DATE']==f['FMSS_DATE'] else 'CROSS_DAY',RECORDING_DAYS=(datetime.fromisoformat(b['BANK_TRANSACTION_DATE'])-datetime.fromisoformat(f['FMSS_DATE'])).days))
+        elif len(bs)>0 and len(bs)==len(fs):
+            groups.append({'MATCH_GROUP':gid,'EFFECTIVE_DATE':key[0],'KODE_VA':key[1],'ID_OUTLET':key[2],'COUNT':len(bs),'BANK_TOTAL':_mua_sum(bs,'BANK_CREDIT'),'FMSS_TOTAL':_mua_sum(fs,'FMSS_NOMINAL'),'FEE_TOTAL':len(bs)*2000,'CROSS_DAY_COUNT':sum(r['BANK_TRANSACTION_DATE']!=key[0] for r in bs),'STATUS_MATCH':'MATCHED_GROUP_BALANCED'})
+            group_details.extend(dict(r,MATCH_GROUP=gid,SIDE=side,STATUS_MATCH='MATCHED_GROUP_BALANCED') for side,rs in [('BANK',bs),('FMSS',fs)] for r in rs)
+        elif bs and fs:
+            groups.append({'MATCH_GROUP':gid,'EFFECTIVE_DATE':key[0],'KODE_VA':key[1],'ID_OUTLET':key[2],'COUNT':0,'BANK_COUNT':len(bs),'FMSS_COUNT':len(fs),'COUNT_DIFFERENCE_BANK_MINUS_FMSS':len(bs)-len(fs),'BANK_TOTAL':_mua_sum(bs,'BANK_CREDIT'),'FMSS_TOTAL':_mua_sum(fs,'FMSS_NOMINAL'),'STATUS_MATCH':'GROUP_DISCREPANCY_REVIEW'})
+            review.extend(dict(r,MATCH_GROUP=gid,SIDE=side,STATUS_MATCH='GROUP_DISCREPANCY_REVIEW') for side,rs in [('BANK',bs),('FMSS',fs)] for r in rs)
+        else:
+            unmatched_b.extend(bs); unmatched_f.extend(fs)
+    # Same identity/date, different amount: keep both rows visible in critical review, no guessing.
+    bidx=defaultdict(list); fidx=defaultdict(list)
+    for r in unmatched_b:bidx[(r['EFFECTIVE_DATE'],r['KODE_VA'],r['ID_OUTLET'])].append(r)
+    for r in unmatched_f:fidx[(r['FMSS_DATE'],r['KODE_VA'],r['ID_OUTLET'])].append(r)
+    conflict=set(bidx)&set(fidx)
+    for key in sorted(conflict):
+        review.extend(dict(r,SIDE=side,STATUS_MATCH='NOMINAL_MISMATCH_REVIEW') for side,rs in [('BANK',bidx[key]),('FMSS',fidx[key])] for r in rs)
+    unmatched_b=[r for k,rs in bidx.items() if k not in conflict for r in rs]
+    unmatched_f=[r for k,rs in fidx.items() if k not in conflict for r in rs]
+    # Exact VA/amount with a different date or outlet is evidence for review, not an auto-match.
+    # This remains limited to remaining in-target records; outside-target rows stay separately auditable.
+    residual_b=defaultdict(list); residual_f=defaultdict(list)
+    for r in unmatched_b: residual_b[(r['KODE_VA'],Decimal(str(r['EXPECTED_FMSS'])))].append(r)
+    for r in unmatched_f: residual_f[(r['KODE_VA'],Decimal(str(r['FMSS_NOMINAL'])))].append(r)
+    date_conflicts=set(residual_b)&set(residual_f)
+    for key in sorted(date_conflicts):
+        review.extend(dict(r,SIDE=side,STATUS_MATCH='DATE_OR_OUTLET_CONFLICT_REVIEW',REASON='VA dan nominal sesuai, tetapi tanggal efektif atau outlet berbeda; jangan auto-match.') for side,rs in [('BANK',residual_b[key]),('FMSS',residual_f[key])] for r in rs)
+    unmatched_b=[r for k,rs in residual_b.items() if k not in date_conflicts for r in rs]
+    unmatched_f=[r for k,rs in residual_f.items() if k not in date_conflicts for r in rs]
+    issue_b=[]; issue_f=[]; pending_b=[]; pending_f=[]; outside_b=[]; outside_f=[]
+    for r in unmatched_b:
+        d=r['EFFECTIVE_DATE']; confirmed=d<today and d in fmss_verified and bool(prepared['fmss_meta']) and clean and integrity_ok
+        rec=dict(r,STATUS_MATCH='BANK_ONLY' if confirmed else 'PENDING_FMSS_COVERAGE',REASON='FMSS coverage diverifikasi PIC' if confirmed else f'Verifikasi FMSS tanggal efektif {d}; H0/coverage belum final')
+        (issue_b if confirmed else pending_b).append(rec)
+    for r in unmatched_f:
+        d=r['FMSS_DATE']; confirmed=d<today and d in bank_verified and clean and integrity_ok and any(m['ROWS']>0 for m in prepared['integrity'])
+        rec=dict(r,STATUS_MATCH='FMSS_ONLY' if confirmed else 'PENDING_BANK_COVERAGE',REASON='Bank coverage dan carryover diverifikasi PIC' if confirmed else f'Verifikasi mutasi Bank tanggal {d} dan tanggal pencatatan berikutnya; tidak ada hardcode jumlah hari')
+        (issue_f if confirmed else pending_f).append(rec)
+    for r in bank:
+        d=r['EFFECTIVE_DATE']
+        if d in targets: continue
+        # Earlier effective dates on the uploaded statement are visible, not counted in target issue.
+        if d<max(targets) and d not in observed:
+            outside_b.append(dict(r,STATUS_MATCH='OUTSIDE_TARGET_PENDING_CROSS_DAY',REASON=f'Tambahkan FMSS {d} dan pilih tanggal efektif {d} untuk verifikasi.'))
+        else: outside_b.append(dict(r,STATUS_MATCH='BANK_OUTSIDE_TARGET',REASON='Tanggal efektif bukan target; tidak dihitung sebagai issue target.'))
+    outside_f=[dict(r,STATUS_MATCH='FMSS_OUTSIDE_TARGET') for r in fmss if r['FMSS_DATE'] not in targets]
+    balanced=[g for g in groups if g['STATUS_MATCH']=='MATCHED_GROUP_BALANCED']
+    mc=len(matched)+sum(g['COUNT'] for g in balanced); cross=sum(r['DATE_RELATION']=='CROSS_DAY' for r in matched)+sum(g['CROSS_DAY_COUNT'] for g in balanced)
+    bt=_mua_number(Decimal(str(_mua_sum(matched,'BANK_CREDIT')))+Decimal(str(_mua_sum(balanced,'BANK_TOTAL'))))
+    ft=_mua_number(Decimal(str(_mua_sum(matched,'FMSS_NOMINAL')))+Decimal(str(_mua_sum(balanced,'FMSS_TOTAL'))))
+    daily=[]
+    for d in sorted(targets):
+        bcount=sum(len(v) for k,v in bg.items() if k[0]==d); fcount=sum(len(v) for k,v in fg.items() if k[0]==d)
+        mcount=sum(r['EFFECTIVE_DATE']==d for r in matched)+sum(g['COUNT'] for g in balanced if g['EFFECTIVE_DATE']==d)
+        daily.append({'EFFECTIVE_DATE':d,'MODE':'H0' if d==today else 'HISTORICAL','BANK_VALID':bcount,'FMSS_VALID':fcount,'MATCHED':mcount,'ISSUE_BANK':sum(r['EFFECTIVE_DATE']==d for r in issue_b),'ISSUE_FMSS':sum(r['FMSS_DATE']==d for r in issue_f),'PENDING_BANK_ONLY':sum(r['EFFECTIVE_DATE']==d for r in pending_b),'PENDING_FMSS_ONLY':sum(r['FMSS_DATE']==d for r in pending_f),'REVIEW_BANK_VALID':bcount-mcount-sum(r['EFFECTIVE_DATE']==d for r in issue_b+pending_b),'REVIEW_FMSS_VALID':fcount-mcount-sum(r['FMSS_DATE']==d for r in issue_f+pending_f),'BANK_COVERAGE_VERIFIED':d in bank_verified,'FMSS_COVERAGE_VERIFIED':d in fmss_verified})
+    summary={'MATCHED':mc,'UNIQUE_MATCHED':len(matched),'BALANCED_GROUP_MATCHED':mc-len(matched),'SAME_DAY':mc-cross,'CROSS_DAY':cross,'BANK_MATCHED':bt,'FMSS_MATCHED':ft,'FEE_MATCHED':mc*2000,'MATCHED_DIFFERENCE':float(Decimal(str(bt))-Decimal(str(ft))-Decimal(mc*2000)), 'ISSUE_FMSS':len(issue_f),'ISSUE_BANK':len(issue_b),'PENDING_FMSS_ONLY':len(pending_f),'PENDING_BANK_ONLY':len(pending_b),'OUTSIDE_BANK':len(outside_b),'OUTSIDE_FMSS':len(outside_f),'OUTSIDE_CARRYOVER':sum(r['STATUS_MATCH']=='OUTSIDE_TARGET_PENDING_CROSS_DAY' for r in outside_b),'REVIEW_RECORDS':len(review),'BANK_TARGET_VALID':sum(len(v) for v in bg.values()),'FMSS_TARGET_VALID':sum(len(v) for v in fg.values()),'BANK_INTEGRITY_OK':integrity_ok,'MODE':'MIXED' if today in targets and len(targets)>1 else ('H0' if today in targets else 'HISTORICAL'),'TARGET_DATES':', '.join(sorted(targets))}
+    summary.update(ISSUE_FMSS_NOMINAL=_mua_sum(issue_f,'FMSS_NOMINAL'),ISSUE_BANK_NOMINAL=_mua_sum(issue_b,'BANK_CREDIT'),PENDING_FMSS_NOMINAL=_mua_sum(pending_f,'FMSS_NOMINAL'),PENDING_BANK_NOMINAL=_mua_sum(pending_b,'BANK_CREDIT'),OUTSIDE_CARRYOVER_NOMINAL=_mua_sum([r for r in outside_b if r['STATUS_MATCH']=='OUTSIDE_TARGET_PENDING_CROSS_DAY'],'BANK_CREDIT'))
+    return {'summary':summary,'matched':matched,'groups':groups,'group_details':group_details,'issue_fmss':issue_f,'issue_bank':issue_b,'pending_fmss':pending_f,'pending_bank':pending_b,'outside_bank':outside_b,'outside_fmss':outside_f,'review':review,'daily':daily,'integrity':prepared['integrity'],'continuity':prepared['continuity'],'fmss_files':prepared['fmss_meta'],'overlap':prepared['overlap']}
+
+
+def _mua_export(result):
+    output=io.BytesIO()
+    with pd.ExcelWriter(output,engine='openpyxl') as writer:
+        for key,value in result.items():
+            df=pd.DataFrame([value] if key=='summary' else value)
+            df.to_excel(writer,sheet_name=key.upper()[:31],index=False)
+            ws=writer.sheets[key.upper()[:31]]; ws.freeze_panes='A2'
+            if len(df.columns): ws.auto_filter.ref=ws.dimensions
+            for row in ws.iter_rows():
+                for cell in row:
+                    # Prevent interpreting descriptions/identifiers as spreadsheet formulas.
+                    if cell.data_type=='f': cell.data_type='s'
+                    if isinstance(cell.value,str) and cell.value.startswith(('=','+','-','@')): cell.data_type='s'
+    return output.getvalue()
+
+
+def render_muamalatva_dashboard(result):
+    s=result['summary']; st.divider(); st.subheader('🎯 Ringkasan Rekonsiliasi MUAMALATVA')
+    st.caption(f"Periode efektif: {s['TARGET_DATES']} · {s['MODE']} · V{MUAMALAT_ENGINE_VERSION}")
+    a,b,c,d=st.columns(4)
+    a.metric('✅ Matched',f"{s['MATCHED']:,} Trx"); a.caption(f"{s['UNIQUE_MATCHED']} unique · {s['BALANCED_GROUP_MATCHED']} group balanced")
+    b.metric('⚠️ Issue FMSS',f"{s['ISSUE_FMSS']} Trx"); b.caption('FMSS Only — confirmed · '+format_rupiah(s['ISSUE_FMSS_NOMINAL']))
+    c.metric('⚠️ Issue Bank',f"{s['ISSUE_BANK']} Trx"); c.caption('Bank Only — confirmed · '+format_rupiah(s['ISSUE_BANK_NOMINAL']))
+    d.metric('Critical Review',f"{s['REVIEW_RECORDS']} Record"); d.caption('Termasuk review file/identitas/kelompok')
+    p,q=st.columns(2)
+    p.metric('FMSS Only — Pending',s['PENDING_FMSS_ONLY']); p.caption(format_rupiah(s['PENDING_FMSS_NOMINAL'])); q.metric('Bank Only — Pending',s['PENDING_BANK_ONLY']); q.caption(format_rupiah(s['PENDING_BANK_NOMINAL']))
+    if s['OUTSIDE_CARRYOVER']:
+        st.warning(f"{s['OUTSIDE_CARRYOVER']} Bank FASTPAY di luar target ({format_rupiah(s['OUTSIDE_CARRYOVER_NOMINAL'])}) perlu verifikasi FMSS tanggal efektif sebelumnya. Lihat detail Bank di kanan.")
+    if s['MODE'] in ('H0','MIXED'): st.info('Tanggal berjalan provisional; tidak tersedia jam mutasi Bank untuk menentukan freshness intraday.')
+    if not s['BANK_INTEGRITY_OK']: st.warning('Integritas/coverage Bank belum dapat dipastikan; cek audit file. Unmatched tidak dikonfirmasi otomatis.')
+    if s['PENDING_FMSS_ONLY'] or s['PENDING_BANK_ONLY'] or s['REVIEW_RECORDS'] or s['OUTSIDE_CARRYOVER'] or not s['BANK_INTEGRITY_OK']:
+        st.warning('Rekonsiliasi belum final. Tindak lanjuti seluruh pending/review sesuai SLA Ops; 0 confirmed issue bukan berarti seluruh data telah terverifikasi.')
+    a,b=st.columns(2)
+    for col,label,denom in [(a,'Match Rate FMSS (valid dalam target)',s['FMSS_TARGET_VALID']),(b,'Match Rate Bank (valid dalam target)',s['BANK_TARGET_VALID'])]:
+        col.metric(label,f"{s['MATCHED']/denom*100:.2f}%" if denom else 'N/A')
+    st.markdown('**📅 Date Alignment Analysis — bukan kecepatan posting**')
+    a,b=st.columns(2); a.metric('Same-day recording',s['SAME_DAY']); b.metric('Cross-day recording',s['CROSS_DAY'])
+    st.caption('Perbandingan tanggal efektif/FMSS dengan tanggal pencatatan Bank. Jam mutasi tidak tersedia; Posting Performance tidak dihitung.')
+    st.dataframe(pd.DataFrame(result['daily']),use_container_width=True,hide_index=True)
+    st.markdown('**💰 Ringkasan Nominal**')
+    a,b,c,d=st.columns(4); a.metric('Matched FMSS',format_rupiah(s['FMSS_MATCHED'])); b.metric('Matched Bank',format_rupiah(s['BANK_MATCHED'])); c.metric('Fee matched',format_rupiah(s['FEE_MATCHED'])); d.metric('Selisih matched',format_rupiah(s['MATCHED_DIFFERENCE']))
+    with st.expander('Bank File Integrity & Coverage',expanded=not s['BANK_INTEGRITY_OK']):
+        st.dataframe(pd.DataFrame(result['integrity']),use_container_width=True,hide_index=True)
+        if result['continuity']: st.dataframe(pd.DataFrame(result['continuity']),use_container_width=True,hide_index=True)
+        st.caption('Saldo internal konsisten tidak membuktikan seluruh periode tersedia. Tidak ada hardcode weekend/cutoff.')
+    def show_rows(title,rows,amount_field=None):
+        if not rows:
+            st.caption(f'{title}: tidak ada.'); return
+        with st.expander(f'{title} ({len(rows):,})',expanded=True):
+            if amount_field: st.caption(format_rupiah(_mua_sum(rows,amount_field)))
+            st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
+    a,b=st.columns(2)
+    with a:
+        st.subheader('🚨 Issue FMSS (FMSS Only)'); st.caption('Ada di FMSS, belum ditemukan di Bank.')
+        show_rows('Confirmed Issue FMSS',result['issue_fmss'],'FMSS_NOMINAL')
+        show_rows('Pending FMSS Only — verifikasi Bank',result['pending_fmss'],'FMSS_NOMINAL')
+        show_rows('FMSS di luar target',result['outside_fmss'],'FMSS_NOMINAL')
+    with b:
+        st.subheader('🚨 Issue Bank (Bank Only)'); st.caption('Ada di Bank, belum ditemukan di FMSS.')
+        show_rows('Confirmed Issue Bank',result['issue_bank'],'BANK_CREDIT')
+        show_rows('Pending Bank Only — verifikasi FMSS',result['pending_bank'],'BANK_CREDIT')
+        show_rows('Bank di luar target / carryover',result['outside_bank'],'BANK_CREDIT')
+    show_rows('Critical Review',result['review'])
+    with st.expander(f"Matched — unique ({s['UNIQUE_MATCHED']})"):
+        st.dataframe(pd.DataFrame(result['matched']),use_container_width=True,hide_index=True)
+    if result['groups']:
+        with st.expander('Balanced Group / Group Discrepancy'):
+            st.caption('Tidak ada pairing individual buatan/FIFO. Grup tidak seimbang ditahan untuk review.')
+            st.dataframe(pd.DataFrame(result['groups']),use_container_width=True,hide_index=True)
+            st.dataframe(pd.DataFrame(result['group_details']),use_container_width=True,hide_index=True)
+    st.download_button('📥 Download Audit MUAMALATVA (.xlsx)',data=_mua_export(result),file_name=f"Audit_MUAMALATVA_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',use_container_width=True)
+
+
+def run_muamalatva_ui():
+    st.subheader('2. Unggah File')
+    def reset():
+        st.session_state.pop('muamalat_result',None)
+        for k in ('mua_targets','mua_bank_verified','mua_fmss_verified'): st.session_state.pop(k,None)
+    a,b=st.columns(2)
+    with a:
+        st.markdown('### 📄 FMSS'); fmss=st.file_uploader('Upload FMSS (satu file gabungan atau beberapa file)',type=['csv','xlsx'],accept_multiple_files=True,key='mua_fmss_v1',on_change=reset)
+    with b:
+        st.markdown('### 🏦 Mutasi Muamalat'); bank=st.file_uploader('Upload ACCOUNT STATEMENT Muamalat',type=['csv'],accept_multiple_files=True,key='mua_bank_v1',on_change=reset)
+        st.caption('Jika mutasi belum tersedia, boleh kosong; FMSS tetap ditampilkan sebagai pending coverage.')
+    if not fmss and not bank:
+        st.info('Upload minimal satu sumber untuk memeriksa coverage.'); return
+    try:
+        prepared=prepare_muamalat_inputs(bank,fmss)
+    except Exception as e:
+        st.session_state.pop('muamalat_result',None); st.error(f'File tidak dapat diproses: {e}'); return
+    today=datetime.now(ZoneInfo('Asia/Jakarta')).date().isoformat()
+    observed=prepared['observed']; effective={r['EFFECTIVE_DATE'] for r in prepared['bank']}
+    periods={m['PERIOD_START'] for m in prepared['integrity']}|{m['PERIOD_END'] for m in prepared['integrity']}
+    options=sorted(d for d in observed|effective|periods if d<=today)
+    default=sorted(d for d in (observed or effective or periods) if d<=today)
+    if not options:
+        st.warning('Tanggal target tidak dapat disimpulkan dari file. Pilih tanggal manual.')
+        targets=[st.date_input('Tanggal target',value=datetime.fromisoformat(today).date(),max_value=datetime.fromisoformat(today).date(),key='mua_manual_date').isoformat()]
+    else:
+        targets=st.multiselect('Tanggal target rekonsiliasi (efektif)',options,default=default,key='mua_targets')
+    st.caption('Default mengikuti tanggal FMSS yang ditemukan. Tambahkan tanggal efektif yang ingin direkonsiliasi. Data di luar target tetap dapat dilihat di audit, tidak dihitung sebagai issue target.')
+    hist=[d for d in targets if d<today]
+    for key in ('mua_bank_verified','mua_fmss_verified'):
+        if key in st.session_state:
+            kept=[d for d in st.session_state[key] if d in hist]
+            if kept!=st.session_state[key]: st.session_state[key]=kept
+    with st.expander('Konfirmasi coverage historical (opsional; hanya setelah verifikasi aktual)'):
+        st.caption('Jangan centang berdasarkan nama file, saldo konsisten, atau hari kerja saja. Verifikasi juga pencatatan lintas hari, termasuk periode tambahan apabila dibutuhkan.')
+        bank_verified=st.multiselect('Tanggal efektif dengan coverage Bank lengkap, termasuk carryover yang telah diperiksa',hist,key='mua_bank_verified',disabled=not bool(bank))
+        fmss_verified=st.multiselect('Tanggal efektif dengan coverage FMSS lengkap dan late posting telah diperiksa',hist,key='mua_fmss_verified',disabled=not bool(fmss))
+    if not bank: bank_verified=[]
+    if not fmss: fmss_verified=[]
+    # Result fingerprint includes current inputs and choices; stale results never displayed.
+    sig=(MUAMALAT_ENGINE_VERSION,today,tuple(sorted(targets)),tuple(sorted(bank_verified)),tuple(sorted(fmss_verified)),tuple(hashlib.sha256(f.getvalue()).hexdigest() for f in list(bank)+list(fmss)))
+    if st.button('🚀 Mulai Croscek Data MUAMALATVA',type='primary',use_container_width=True,disabled=not targets):
+        try:
+            st.session_state['muamalat_result']=(sig,reconcile_muamalatva(prepared,targets,bank_verified,fmss_verified,today))
+        except Exception as e:
+            st.session_state.pop('muamalat_result',None); st.error(f'Rekonsiliasi gagal: {e}')
+    saved=st.session_state.get('muamalat_result')
+    if saved and saved[0]==sig: render_muamalatva_dashboard(saved[1])
+
+
+# ============================================================
 # UI - PILIH BANK
 # ============================================================
 
@@ -11053,7 +11484,7 @@ opsi_bank = [
     "INDOMARET",
     "BRI TIKET",
     "BSIVA",
-    "MuamalatVA"
+    "MUAMALATVA"
 ]
 
 pilihan_bank = st.selectbox(
@@ -11186,16 +11617,19 @@ if pilihan_bank == "BRI TIKET":
 # ============================================================
 # GUARD - ENGINE BANK BELUM TERSEDIA
 # ============================================================
-# BSIVA dan MuamalatVA sengaja tetap ditampilkan pada selector
+# BSIVA sengaja tetap ditampilkan pada selector
 # agar PIC mengetahui bank tersebut termasuk scope pengembangan.
 # Namun rekonsiliasi DILARANG berjalan sampai engine khususnya
 # sudah dibuat dan divalidasi. Ini mencegah kedua bank tersebut
 # jatuh ke generic fallback dan menghasilkan hasil rekonsiliasi
 # yang terlihat valid padahal rule bank-nya belum tersedia.
 
+if pilihan_bank == "MUAMALATVA":
+    run_muamalatva_ui()
+    st.stop()
+
 BANK_ENGINE_BELUM_TERSEDIA = {
-    "BSIVA",
-    "MuamalatVA"
+    "BSIVA"
 }
 
 if pilihan_bank in BANK_ENGINE_BELUM_TERSEDIA:
