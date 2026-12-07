@@ -8740,121 +8740,97 @@ def _indomaret_export_xlsx(result):
 
 
 def render_indomaret_dashboard():
-    result = st.session_state.get("indomaret_result", {})
-    if not result:
-        return
-    summary = result["summary"]
-    st.divider(); st.subheader("🎯 Ringkasan Rekonsiliasi INDOMARET")
-    st.caption(f"Periode target (tanggal source): **{safe_date_string(result['recon_dates'])}** · {result['recon_mode']} · V2.1")
-    if result["recon_mode"] in {"H0","MIXED"}:
-        st.info("Tanggal berjalan dinilai per tanggal (H0/provisional). Tanggal sebelumnya tidak otomatis dianggap memiliki coverage lengkap.")
-    a,b,c,d = st.columns(4)
-    a.metric("✅ Matched Sempurna", f"{summary['matched_count']:,} Trx")
-    b.metric("⚠️ Issue FMSS", f"{summary['issue_fmss_count']:,} Trx"); b.caption("FMSS Only")
-    c.metric("⚠️ Issue INDOMARET", f"{summary['issue_source_count']:,} Trx"); c.caption("INDOMARET Only")
-    critical = sum(summary[k] for k in ["nominal_mismatch_count","reference_conflict_count","ambiguous_count","invalid_count"])
-    d.metric("🚨 Critical Review", f"{critical:,} Record")
+    """Adaptive UI only; original reconciliation result and export are unchanged."""
+    result = st.session_state.get('indomaret_result', {})
+    if not result: return
+    summary = result['summary']
     pf, ps = summary['pending_fmss_count'], summary['pending_source_count']
-    if pf or ps:
-        st.warning("Rekonsiliasi belum final. Unmatched tetap perlu ditindaklanjuti; status pending bukan bukti transaksi sudah masuk atau alasan menunda eskalasi.")
-        p1,p2=st.columns(2)
-        p1.metric("FMSS Only — Pending Verification",f"{ps:,} Trx"); p1.caption(format_rupiah(summary['pending_source_nominal']))
-        p2.metric("INDOMARET Only — Pending Verification",f"{pf:,} Trx"); p2.caption(format_rupiah(summary['pending_fmss_nominal']))
-        if pf:
-            st.info("Historical: tambahkan FMSS D+1 bila bukti belum tersedia. H0: perbarui snapshot FMSS. Jika transaksi tetap belum ditemukan, investigasi dan eskalasi sesuai SOP.")
-        if ps:
-            st.info("FMSS Only pending: verifikasi sumber INDOMARET dan kemungkinan posting carryover dari D-1.")
-    if critical:
-        st.warning("Ada critical review yang harus ditelusuri sebelum rekonsiliasi dinyatakan selesai.")
-    for row in result['df_unmatched_clusters'].to_dict('records'):
-        st.warning(f"Posting anomaly candidate: {row['COUNT']} transaksi source belum matched dalam satu rangkaian {row['SOURCE_START']} — {row['SOURCE_END']}. Periksa coverage atau posting tertunda; penyebab belum diketahui.")
-    if summary['outside_count']:
-        st.info(f"FMSS D+1 di luar scope target: {summary['outside_count']:,} Trx · {format_rupiah(summary['outside_nominal'])}. Search pool saja, bukan issue tanggal target.")
+    critical = sum(summary[k] for k in ['nominal_mismatch_count','reference_conflict_count','ambiguous_count','invalid_count'])
+    issues = summary['issue_fmss_count'] + summary['issue_source_count']
+    st.divider()
+    st.subheader('🎯 Rekonsiliasi INDOMARET')
+    st.caption(f"Periode target (tanggal source): {safe_date_string(result['recon_dates'])} · {result['recon_mode']} · Adaptive UI")
+    a,b,c,d = st.columns(4)
+    a.metric('✅ Matched', f"{summary['matched_count']:,} Trx")
+    b.metric('Issue FMSS', f"{summary['issue_fmss_count']:,} Trx")
+    c.metric('Issue INDOMARET', f"{summary['issue_source_count']:,} Trx")
+    d.metric('Pending', f'{pf+ps:,} Trx')
+    if pf or ps or critical or issues:
+        reasons = []
+        if issues: reasons.append(f'{issues:,} issue')
+        if pf or ps: reasons.append(f'{pf+ps:,} pending')
+        if critical: reasons.append(f'{critical:,} record Critical Review')
+        msg = 'Perlu tindak lanjut: ' + '; '.join(reasons) + '. Verifikasi dan eskalasi sesuai SLA Ops.'
+        if critical or issues: st.error(msg)
+        else: st.warning(msg)
+    elif summary['matched_count']:
+        st.success('Seluruh transaksi valid yang tersedia dalam target berhasil matched.')
+    else: st.info('Tidak ada transaksi matched pada data yang tersedia; bukan bukti coverage lengkap.')
+    if result['recon_mode'] in ('H0','MIXED'):
+        st.caption('H0 bersifat provisional; historical tidak otomatis memiliki coverage lengkap.')
+    else: st.caption('Kesimpulan terbatas pada coverage file yang tersedia.')
     def perf_line(stats):
-        return " · ".join(f"{label} **{format_duration_compact(stats.get(key))}**" for label,key in [("Avg","average_seconds"),("Median","median_seconds"),("P95","p95_seconds"),("Fastest","fastest_seconds"),("Slowest","slowest_seconds")])
-    with st.container(border=True):
-        st.markdown("**⚡ Normal Posting Performance — INDOMARET → FMSS**")
-        if summary['normal_count']:
-            st.markdown(perf_line(result['normal_stats']))
-        else:
-            st.info("Belum ada baseline normal yang cukup; lihat detail performansi dan overall.")
-        st.caption(f"Basis {summary['normal_count']:,} dari {summary['matched_count']:,} matched. Baseline dinilai per tanggal source.")
-    for row in result['df_batches'].to_dict('records'):
-        with st.container(border=True):
-            st.markdown("**⚠️ Detected Batch Delay — INDOMARET → FMSS**")
-            st.markdown(f"**{row['count']:,} Trx · {format_rupiah(row['NOMINAL'])}** · Cross-day {row['CROSS_DAY_COUNT']:,} Trx")
-            st.markdown(perf_line(row))
-            st.caption(f"Source: {row['SOURCE_START']} – {row['SOURCE_END']} | FMSS release: {row['RELEASE_START']} – {row['RELEASE_END']}")
-            st.caption("Seluruh transaksi cluster ini matched. Pola release diinfer dari data, bukan diagnosis cutoff/gangguan resmi.")
-    with st.container(border=True):
-        st.markdown("**Overall Posting Performance — seluruh strong matched dengan latency valid**")
-        st.markdown(perf_line(result['overall_stats']))
-        st.caption(f"Basis {result['overall_stats']['count']:,} transaksi; cross-day total {summary['cross_day_total']:,} (dapat termasuk batch).")
-        st.caption(f"Accounting: Normal {summary['normal_count']} · Batch {summary['batch_count']} · Outlier {summary['outlier_count']} · Cross-day review {summary['cross_day_review_count']} · Baseline insufficient {summary['baseline_insufficient_count']} · Time anomaly {summary['time_anomaly_count']} · Pairing review {summary['pairing_review_count']}.")
-        if sum(summary[k] for k in ['outlier_count','cross_day_review_count','time_anomaly_count','pairing_review_count','baseline_insufficient_count']):
-            st.warning("Ada transaksi performansi yang memerlukan review; lihat detail matched.")
-    st.subheader("💰 Ringkasan Nominal")
+        return ' · '.join(f'{label} **{format_duration_compact(stats.get(key))}**' for label,key in [('Avg','average_seconds'),('Median','median_seconds'),('P95','p95_seconds'),('Fastest','fastest_seconds'),('Slowest','slowest_seconds')])
+    st.markdown('**⚡ Normal Posting Performance — INDOMARET → FMSS**')
+    if summary['normal_count']: st.markdown(perf_line(result['normal_stats']))
+    else: st.caption('Belum ada baseline normal yang cukup; lihat detail performansi.')
+    st.caption(f"Basis {summary['normal_count']:,} dari {summary['matched_count']:,} matched. Baseline per tanggal source.")
+    if summary['batch_count']:
+        st.warning(f"Detected Batch Delay: {summary['batch_count']:,} matched. Pola release diinfer dari data, bukan diagnosis resmi.")
+    perf_review = sum(summary[k] for k in ['outlier_count','cross_day_review_count','time_anomaly_count','pairing_review_count','baseline_insufficient_count'])
+    if perf_review: st.warning(f'{perf_review:,} matched memerlukan review performansi atau baseline; lihat detail.')
+    if not result['df_unmatched_clusters'].empty:
+        st.warning('Posting anomaly candidate: ada kelompok transaksi source belum matched. Periksa coverage/posting tertunda; penyebab belum diketahui.')
+    st.markdown('**💰 Ringkasan Nominal**')
     n1,n2,n3=st.columns(3)
-    n1.metric("Matched",format_rupiah(summary['matched_nominal'])); n2.metric("Issue FMSS",format_rupiah(summary['issue_fmss_nominal'])); n3.metric("Issue INDOMARET",format_rupiah(summary['issue_source_nominal']))
+    n1.metric('Matched',format_rupiah(summary['matched_nominal']))
+    n2.metric('Issue FMSS',format_rupiah(summary['issue_fmss_nominal']))
+    n3.metric('Issue INDOMARET',format_rupiah(summary['issue_source_nominal']))
     def show_frame(frame, cols=None):
         if not frame.empty:
             st.dataframe(frame[[c for c in cols if c in frame.columns]] if cols else frame,use_container_width=True,hide_index=True)
-    source_cols=["SOURCE_PAYMENT_REF","SOURCE_TRANSACTION_ID","NOMINAL_ASLI","_TANGGAL_DT","STATUS_MATCH","AGE_SECONDS","NORMAL_WINDOW_SECONDS","ACTION_REQUIRED","PENDING_REASON"]
-    fmss_cols=["FMSS_PAYMENT_REF","FMSS_TRANSACTION_ID","FMSS_NOMINAL","FMSS_DATETIME","FMSS_ID_DEPOSIT","STATUS_MATCH","AGE_SECONDS","ACTION_REQUIRED","PENDING_REASON"]
-    with st.expander(f"✅ Lihat Matched Detail ({summary['matched_count']:,})"):
-        show_frame(result['df_matched'],["SOURCE_PAYMENT_REF","SOURCE_TRANSACTION_ID","NOMINAL_ASLI","_TANGGAL_DT","MATCH_FMSS_DATETIME","POSTING_LATENCY_SECONDS","PERFORMANCE_CLASS","BATCH_ID","FMSS_ID_DEPOSIT","FMSS_ID_OUTLET","MATCH_METHOD","MATCH_CONFIDENCE","DATE_RELATION"])
-    # V2.1 UI only: confirmed and pending stay in their own source column.
-    col1,col2=st.columns(2)
-    with col1:
-        with st.container(border=True):
-            st.subheader("🚨 Issue FMSS (FMSS Only)")
-            st.caption("Ada di FMSS, belum ditemukan di INDOMARET.")
-            c1,c2=st.columns(2)
-            c1.metric("Confirmed", f"{summary['issue_fmss_count']:,} Trx")
-            c2.metric("Pending", f"{ps:,} Trx")
-            st.markdown("**Confirmed Issue FMSS**")
-            if result['df_issue_fmss'].empty:
-                st.caption("Tidak ada Issue FMSS terkonfirmasi dalam scope; cek pending/review.")
-            else:
-                show_frame(result['df_issue_fmss'],fmss_cols)
-            st.divider()
-            if not result['df_pending_source'].empty:
-                with st.expander(f"Pending FMSS Only — verifikasi INDOMARET ({len(result['df_pending_source']):,})", expanded=True):
-                    st.caption(format_rupiah(summary['pending_source_nominal']))
-                    show_frame(result['df_pending_source'],fmss_cols)
-            else:
-                st.caption("Tidak ada Pending FMSS Only.")
-    with col2:
-        with st.container(border=True):
-            st.subheader("🚨 Issue INDOMARET (INDOMARET Only)")
-            st.caption("Ada di INDOMARET, belum ditemukan di FMSS.")
-            c1,c2=st.columns(2)
-            c1.metric("Confirmed", f"{summary['issue_source_count']:,} Trx")
-            c2.metric("Pending", f"{pf:,} Trx")
-            st.markdown("**Confirmed Issue INDOMARET**")
-            if result['df_issue_source'].empty:
-                st.caption("Tidak ada Issue INDOMARET terkonfirmasi dalam scope; cek pending/review.")
-            else:
-                show_frame(result['df_issue_source'],source_cols)
-            st.divider()
-            if not result['df_pending_fmss'].empty:
-                with st.expander(f"Pending INDOMARET Only — verifikasi FMSS ({len(result['df_pending_fmss']):,})", expanded=True):
-                    st.caption(format_rupiah(summary['pending_fmss_nominal']))
-                    show_frame(result['df_pending_fmss'],source_cols)
-            else:
-                st.caption("Tidak ada Pending INDOMARET Only.")
-    # Other review tables retain their existing full-width layout.
-    for label,key,cols in [("FMSS D+1 di luar scope","df_outside_target",fmss_cols),("Nominal Mismatch","df_nominal_mismatch",None),("Reference Conflict","df_reference_conflict",None),("Ambiguous","df_ambiguous",None),("Invalid Source","df_invalid_source",None),("Invalid FMSS","df_invalid_fmss",None)]:
+    def show_detail(label,key,cols=None,nominal=None,expanded=False,note=None):
         frame=result[key]
-        if not frame.empty:
-            with st.expander(f"{label} ({len(frame):,})",expanded=key.startswith('df_pending')): show_frame(frame,cols)
-    with st.expander("📅 Coverage, H0 dan dynamic window per tanggal"):
+        if frame.empty: return
+        with st.expander(f'{label} ({len(frame):,})',expanded=expanded):
+            if nominal is not None: st.caption(format_rupiah(nominal))
+            if note: st.caption(note)
+            show_frame(frame,cols)
+    source_cols=['SOURCE_PAYMENT_REF','SOURCE_TRANSACTION_ID','NOMINAL_ASLI','_TANGGAL_DT','STATUS_MATCH','AGE_SECONDS','NORMAL_WINDOW_SECONDS','ACTION_REQUIRED','PENDING_REASON']
+    fmss_cols=['FMSS_PAYMENT_REF','FMSS_TRANSACTION_ID','FMSS_NOMINAL','FMSS_DATETIME','FMSS_ID_DEPOSIT','STATUS_MATCH','AGE_SECONDS','ACTION_REQUIRED','PENDING_REASON']
+    if issues or pf or ps:
+        left,right=st.columns(2)
+        with left:
+            st.markdown('**🚨 Issue FMSS (FMSS Only)**')
+            show_detail('Issue FMSS','df_issue_fmss',fmss_cols,summary['issue_fmss_nominal'],True)
+            show_detail('Pending FMSS Only — verifikasi INDOMARET','df_pending_source',fmss_cols,summary['pending_source_nominal'],True,'Verifikasi source D dan D-1; kemungkinan carryover belum terkonfirmasi.')
+            if not summary['issue_fmss_count'] and not ps: st.caption('Tidak ada issue atau pending FMSS.')
+        with right:
+            st.markdown('**🚨 Issue INDOMARET (INDOMARET Only)**')
+            show_detail('Issue INDOMARET','df_issue_source',source_cols,summary['issue_source_nominal'],True)
+            show_detail('Pending INDOMARET Only — verifikasi FMSS','df_pending_fmss',source_cols,summary['pending_fmss_nominal'],True,'Historical: verifikasi FMSS D+1. H0: perbarui snapshot FMSS. Eskalasi sesuai SOP bila belum ditemukan.')
+            if not summary['issue_source_count'] and not pf: st.caption('Tidak ada issue atau pending INDOMARET.')
+    for label,key in [('Nominal Mismatch','df_nominal_mismatch'),('Reference Conflict','df_reference_conflict'),('Ambiguous','df_ambiguous'),('Invalid Source','df_invalid_source'),('Invalid FMSS','df_invalid_fmss')]:
+        show_detail(label,key,expanded=True)
+    if summary['matched_count']:
+        show_detail('Lihat Matched Detail','df_matched',['SOURCE_PAYMENT_REF','SOURCE_TRANSACTION_ID','NOMINAL_ASLI','_TANGGAL_DT','MATCH_FMSS_DATETIME','POSTING_LATENCY_SECONDS','PERFORMANCE_CLASS','BATCH_ID','FMSS_ID_DEPOSIT','FMSS_ID_OUTLET','MATCH_METHOD','MATCH_CONFIDENCE','DATE_RELATION'])
+    if summary['outside_count']:
+        show_detail(f"Di luar periode target — FMSS {format_rupiah(summary['outside_nominal'])}",'df_outside_target',fmss_cols,note='Search pool D+1, bukan issue tanggal target.')
+    with st.expander('Detail Posting Performance',expanded=False):
+        st.markdown('**Overall — seluruh strong matched dengan latency valid**')
+        st.markdown(perf_line(result['overall_stats']))
+        st.caption(f"Basis {result['overall_stats']['count']:,} transaksi; cross-day {summary['cross_day_total']:,} (dapat termasuk batch).")
+        st.caption(f"Accounting: Normal {summary['normal_count']} · Batch {summary['batch_count']} · Outlier {summary['outlier_count']} · Cross-day review {summary['cross_day_review_count']} · Baseline insufficient {summary['baseline_insufficient_count']} · Time anomaly {summary['time_anomaly_count']} · Pairing review {summary['pairing_review_count']}.")
+        for row in result['df_batches'].to_dict('records'):
+            st.markdown(f"**Detected Batch Delay: {row['count']:,} Trx · {format_rupiah(row['NOMINAL'])}** · Cross-day {row['CROSS_DAY_COUNT']:,} Trx")
+            st.markdown(perf_line(row))
+            st.caption(f"Source: {row['SOURCE_START']} – {row['SOURCE_END']} | FMSS release: {row['RELEASE_START']} – {row['RELEASE_END']}")
+        if not result['df_unmatched_clusters'].empty:
+            st.markdown('**Unmatched posting anomaly candidates**'); show_frame(result['df_unmatched_clusters'])
+    with st.expander('Informasi Teknis & Coverage',expanded=False):
         show_frame(result['df_daily']); show_frame(result['df_fmss_files'])
-        st.caption("Tanggal yang teramati dan waktu export bukan bukti cakupan penuh. Konfirmasi coverage adalah tanggung jawab PIC.")
-    if not pf and not ps and not critical and not summary['issue_fmss_count'] and not summary['issue_source_count']:
-        st.success("Semua transaksi source valid yang di-upload telah matched. Kesimpulan terbatas pada cakupan file yang tersedia.")
-    st.download_button("📥 Download Audit INDOMARET (.xlsx)",data=_indomaret_export_xlsx(result),file_name=f"Audit_INDOMARET_V2_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",type="primary",use_container_width=True)
-
+        st.caption('Tanggal teramati dan waktu export bukan bukti coverage penuh; konfirmasi coverage adalah tanggung jawab PIC.')
+    st.download_button('📥 Download Audit INDOMARET (.xlsx)',data=_indomaret_export_xlsx(result),file_name=f"Audit_INDOMARET_V2_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',type='primary',use_container_width=True)
 
 # ============================================================
 # BRI TIKET ENGINE — OWNED, SELF-CONTAINED
@@ -10673,118 +10649,38 @@ def render_britiket_dashboard():
         coverage_review = pd.DataFrame()
         auto_success = pd.DataFrame()
 
-    # ========================================================
-    # HEADER PRODUKSI
-    # ========================================================
+    # Adaptive UI — group counts and export semantics are unchanged.
     st.divider()
-    st.subheader("🎫 Rekonsiliasi BRI Tiket")
-
-    st.caption(
-        "Periode request FMSS: "
-        f"**{safe_date_string(meta.get('recon_dates', []))}** | "
-        "Masa berlaku tiket: **2 jam**"
-    )
-
-    coverage_dates = meta.get("bank_coverage_dates", [])
-    if coverage_dates:
-        st.caption(
-            "Coverage mutasi BRI: **"
-            + ", ".join(
-                pd.Timestamp(value).strftime("%d/%m/%Y")
-                for value in coverage_dates
-            )
-            + "**"
-        )
-
-    if meta.get("recon_mode") == "H0":
-        st.info(
-            "🟦 **Mode H0 / Intraday.** Hasil mengikuti snapshot FMSS dan mutasi "
-            "BRI yang di-upload. Data yang belum tercakup snapshot bank tidak langsung "
-            "dianggap sebagai issue."
-        )
-
-    # ========================================================
-    # STATUS REKONSILIASI
-    # ========================================================
-    critical_count = int(meta.get("critical_count", 0))
-    critical_nominal = float(meta.get("critical_nominal", 0) or 0)
+    st.subheader('🎫 Rekonsiliasi BRI Tiket')
+    st.caption(f"Periode request FMSS: {safe_date_string(meta.get('recon_dates', []))} · {meta.get('recon_mode','')} · Masa berlaku tiket: 2 jam")
+    critical_count = int(meta.get('critical_count', 0))
+    critical_nominal = float(meta.get('critical_nominal', 0) or 0)
     ambiguous_count = int(len(ambiguous))
-    review_count = int(
-        len(cutoff_late)
-        + len(coverage_review)
-        + len(bank_review)
-    )
-
-    if critical_count > 0:
-        st.error(
-            "🚨 **Perlu tindakan CS.** Ditemukan transaksi yang sudah masuk BRI "
-            "tetapi FMSS belum normal. Prioritaskan tabel Bank Hit / FMSS Issue di bawah."
-        )
-    elif ambiguous_count > 0:
-        st.warning(
-            "⚠️ **Tidak ada critical bank-hit yang terkonfirmasi, tetapi ada transaksi ambiguous.** "
-            "Jangan lakukan atribusi outlet sebelum review manual selesai."
-        )
-    elif review_count > 0:
-        st.warning(
-            "🟡 **Tidak ada critical Bank Hit / FMSS Issue.** Namun masih ada transaksi "
-            "review yang perlu diperiksa sebelum rekonsiliasi dinyatakan clean."
-        )
+    review_count = int(len(cutoff_late) + len(coverage_review) + len(bank_review))
+    a,b,c,d = st.columns(4)
+    a.metric('✅ Auto Success', f"{meta.get('auto_success_count', 0):,} Trx")
+    b.metric('Bank Hit / FMSS Issue', f'{critical_count:,} Trx')
+    c.metric('Perlu Review', f'{review_count + ambiguous_count:,} Record')
+    d.metric('Manual Recovered', f"{meta.get('manual_recovered_count', 0):,} Trx")
+    if critical_count:
+        st.error(f'Perlu tindakan CS: {critical_count:,} Bank Hit / FMSS Issue · {format_rupiah(critical_nominal)}. Prioritaskan transaksi ini.')
+    elif ambiguous_count or review_count:
+        st.warning(f'Perlu review: {review_count:,} record review dan {ambiguous_count:,} ambiguous. Jangan atribusikan outlet tanpa bukti.')
+    elif not results.empty:
+        st.success('Tidak ditemukan critical Bank Hit / FMSS Issue atau kelompok review pada data yang tersedia.')
     else:
-        st.success(
-            "✅ **Rekonsiliasi clean.** Tidak ditemukan critical issue, ambiguous, "
-            "cutoff/late, coverage review, maupun bank review."
-        )
-
-    # ========================================================
-    # 1. PERLU TINDAKAN CS
-    # ========================================================
-    st.markdown("### 🚨 Perlu Tindakan CS")
-    a1, a2, a3 = st.columns(3)
-    a1.metric(
-        "Bank Hit / FMSS Issue",
-        f"{critical_count:,} Trx"
-    )
-    a2.metric(
-        "Nominal Terdampak",
-        format_rupiah(critical_nominal)
-    )
-    a3.metric(
-        "Ambiguous",
-        f"{ambiguous_count:,} Trx"
-    )
-
-    # ========================================================
-    # 2. PERLU REVIEW
-    # ========================================================
-    st.markdown("### ⚠️ Perlu Review")
-    r1, r2, r3 = st.columns(3)
-    r1.metric(
-        "Cutoff / Late",
-        f"{len(cutoff_late):,} Trx"
-    )
-    r2.metric(
-        "Coverage / Data Review",
-        f"{len(coverage_review):,} Trx"
-    )
-    r3.metric(
-        "Bank Review",
-        f"{len(bank_review):,} Trx"
-    )
-
-    # ========================================================
-    # 3. SUDAH SELESAI
-    # ========================================================
-    st.markdown("### ✅ Sudah Selesai")
-    s1, s2 = st.columns(2)
-    s1.metric(
-        "Auto Success",
-        f"{meta.get('auto_success_count', 0):,} Trx"
-    )
-    s2.metric(
-        "Sudah Direcovery Manual",
-        f"{meta.get('manual_recovered_count', 0):,} Trx"
-    )
+        st.info('Tidak ada hasil FMSS pada data yang tersedia; bukan bukti coverage lengkap.')
+    if critical_count and (review_count or ambiguous_count):
+        st.warning(f'Tambahan review: {review_count:,} record dan {ambiguous_count:,} ambiguous; jangan atribusikan outlet tanpa bukti.')
+    if meta.get('recon_mode') == 'H0':
+        st.caption('H0 / intraday bersifat provisional; data di luar snapshot tidak langsung menjadi issue.')
+    st.markdown('**💰 Nominal Terdampak — Bank Hit / FMSS Issue**')
+    st.markdown(f'**{format_rupiah(critical_nominal)}**')
+    with st.expander('Informasi Teknis & Coverage', expanded=False):
+        st.caption('Coverage mutasi BRI: ' + (', '.join(pd.Timestamp(v).strftime('%d/%m/%Y') for v in meta.get('bank_coverage_dates', [])) or '-'))
+        st.caption(f'Cutoff / Late: {len(cutoff_late):,} · Coverage / Data Review: {len(coverage_review):,} · Bank Review: {len(bank_review):,} · Ambiguous: {ambiguous_count:,}. Jumlah review adalah record per kelompok, bukan jumlah transaksi unik.')
+        st.caption(f"FMSS snapshot: {meta.get('fmss_snapshot','-')} · Bank snapshot: {meta.get('bank_snapshot','-')} · Bank last transaction: {meta.get('bank_observed_last_transaction','-')}")
+        st.caption('Kesimpulan terbatas pada file yang tersedia.')
 
     # ========================================================
     # TABLE HELPERS
@@ -10821,8 +10717,8 @@ def render_britiket_dashboard():
     # ========================================================
     # ACTION TABLES — URUT BERDASARKAN PRIORITAS OPERASIONAL
     # ========================================================
-    st.divider()
-    st.subheader("📋 Detail Tindak Lanjut")
+    if critical_count or ambiguous_count or review_count:
+        st.markdown("**📋 Detail Tindak Lanjut**")
 
     if not critical.empty:
         st.error(
@@ -10830,8 +10726,6 @@ def render_britiket_dashboard():
             "dalam lifecycle tiket, tetapi FMSS masih Pending/Gagal/Expired."
         )
         show_fmss_table(critical)
-    else:
-        st.success("Tidak ada transaksi Bank Hit / FMSS Issue yang terkonfirmasi.")
 
     if not ambiguous.empty:
         with st.expander(
@@ -10901,8 +10795,6 @@ def render_britiket_dashboard():
     # ========================================================
     # AUDIT / RESOLVED TABLES — BUKAN PRIORITAS HARIAN
     # ========================================================
-    st.divider()
-    st.subheader("✅ Transaksi Selesai / Audit")
 
     if not manual.empty:
         with st.expander(
@@ -10969,8 +10861,6 @@ def render_britiket_dashboard():
     # ========================================================
     # EXPORT KHUSUS BRI TIKET
     # ========================================================
-    st.divider()
-    st.subheader("📥 Export Laporan BRI Tiket")
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -13235,815 +13125,96 @@ if st.session_state.sudah_diproses:
     df_permata_non_faspay = st.session_state.df_permata_non_faspay
     permata_coverage_meta = st.session_state.permata_coverage_meta
 
+    # Adaptive UI only. Original session frames and Excel summary are read-only.
     st.divider()
-
-    # ========================================================
-    # HEADER
-    # ========================================================
-
-    st.subheader(
-        f"🎯 Ringkasan Rekonsiliasi {pilihan_bank}"
-    )
-
-    st.caption(
-        f"Periode rekonsiliasi: "
-        f"**{safe_date_string(st.session_state.recon_dates)}**"
-    )
-
-    if st.session_state.recon_mode == "H0":
-
-        st.info(
-            "🟦 **Rekonsiliasi H0 / Intraday terdeteksi.** "
-            f"Tanggal target sama dengan hari ini. Waktu sistem: "
-            f"**{st.session_state.recon_now_label}**. "
-            "Hasil merupakan snapshot berjalan; engine akan memberi "
-            "indikator khusus jika ditemukan aktivitas cross-day atau "
-            "timestamp bank yang belum mungkin terjadi."
-        )
-
-    # ========================================================
-    # METRIC
-    # ========================================================
-
-    m1, m2, m3, m4 = st.columns(4)
-
-    m1.metric(
-        "✅ Matched Sempurna",
-        f"{summary['matched_count']:,} Trx"
-    )
-
-    m2.metric(
-        "⚠️ Issue FMSS",
-        f"{summary['fmss_only_count']:,} Trx"
-    )
-
-    m3.metric(
-        "⚠️ Issue Bank",
-        f"{summary['bank_only_count']:,} Trx"
-    )
-
-    m4.metric(
-        "🚨 Invalid VA",
-        f"{summary['invalid_int_count'] + summary['invalid_bnk_count']:,} Trx"
-    )
-
-    # ========================================================
-    # PERMATAVA H0 COVERAGE INDICATOR
-    # ========================================================
-    if pilihan_bank == "PERMATAVA":
-        if permata_coverage_meta.get("balance_check") not in ("PASS", "NOT_AVAILABLE", None):
-            st.warning("⚠️ Kontrol saldo/total mutasi Permata memerlukan review: "
-                       f"{permata_coverage_meta.get('balance_check')}.")
-        if not df_permata_non_faspay.empty:
-            st.warning(f"Ada {len(df_permata_non_faspay):,} kredit non-FASPAY yang dipisahkan dari "
-                       "pool rekonsiliasi. Detail tersedia pada Excel audit.")
-        if st.session_state.recon_mode == "H0":
-            st.info(
-                "ℹ️ **H0 PermataVA — waktu snapshot mutasi belum terverifikasi.** "
-                "Nama file mutasi tidak mengandung jam ekspor; transaksi terakhir "
-                "hanya menunjukkan aktivitas terakhir, bukan bukti cutoff/snapshot. "
-                f"Last Bank Txn: **{str(permata_coverage_meta.get('last_bank_transaction') or '-')}**; "
-                f"Last FMSS Txn: **{str(permata_coverage_meta.get('last_fmss_transaction') or '-')}**."
-            )
-            if not df_permata_pending_fmss.empty or not df_permata_pending_bank.empty:
-                st.warning(
-                    f"⏳ **Pending Bank Coverage Review: {len(df_permata_pending_fmss):,} trx** "
-                    f"/ **Pending FMSS Update: {len(df_permata_pending_bank):,} trx**. "
-                    "Transaksi tetap dapat diaudit, tetapi tidak menjadi false Issue H0 "
-                    "sebelum coverage kedua sumber dapat dibandingkan secara layak."
-                )
-                with st.expander("🔎 Lihat detail Pending H0 PermataVA", expanded=False):
-                    if not df_permata_pending_fmss.empty:
-                        st.markdown("**FMSS menunggu verifikasi coverage bank**")
-                        st.dataframe(df_permata_pending_fmss[
-                            [c for c in ["KODE_VA", "_TANGGAL_DT", "NOMINAL_ASLI",
-                                         "EXPECTED_BANK", "STATUS_MATCH", "PENDING_REASON"]
-                             if c in df_permata_pending_fmss.columns]],
-                            use_container_width=True,hide_index=True)
-                    if not df_permata_pending_bank.empty:
-                        st.markdown("**Bank menunggu update FMSS**")
-                        st.dataframe(df_permata_pending_bank[
-                            [c for c in ["KODE_VA", "_TANGGAL_DT", "_CREDIT_NUM",
-                                         "STATUS_MATCH", "PENDING_REASON"]
-                             if c in df_permata_pending_bank.columns]],
-                            use_container_width=True,hide_index=True)
-
-    # ========================================================
-    # BNIVA CROSS-DAY / H0 INDICATOR
-    # ========================================================
-
-    if pilihan_bank == "BNIVA":
-
-        bniva_cutoff_count = len(df_bniva_h1_cutoff)
-        bniva_retry_count = len(df_bniva_h1_retry)
-        bniva_time_anomaly_count = len(df_bniva_time_anomaly)
-
-        bniva_cutoff_nominal = (
-            df_bniva_h1_cutoff["_CREDIT_NUM"].sum()
-            if (
-                not df_bniva_h1_cutoff.empty
-                and "_CREDIT_NUM" in df_bniva_h1_cutoff.columns
-            )
-            else 0
-        )
-
-        bniva_retry_nominal = (
-            df_bniva_h1_retry["NOMINAL_ASLI"].sum()
-            if (
-                not df_bniva_h1_retry.empty
-                and "NOMINAL_ASLI" in df_bniva_h1_retry.columns
-            )
-            else 0
-        )
-
-        if (
-            bniva_cutoff_count > 0
-            or bniva_retry_count > 0
-            or bniva_time_anomaly_count > 0
-        ):
-
-            info_parts = []
-
-            if bniva_cutoff_count > 0:
-                info_parts.append(
-                    f"**{bniva_cutoff_count:,} transaksi / "
-                    f"{format_rupiah(bniva_cutoff_nominal)}** "
-                    "ditandai sebagai **Potential H-1 Cutoff** "
-                    "karena Post Date berada setelah waktu snapshot file / H0 "
-                    "dan Journal No. valid tersedia."
-                )
-
-            if bniva_retry_count > 0:
-                info_parts.append(
-                    f"**{bniva_retry_count:,} transaksi FMSS / "
-                    f"{format_rupiah(bniva_retry_nominal)}** "
-                    "ditandai sebagai **H-1 Retry / Carryover** karena "
-                    "keterangan FMSS menunjuk source transaction D-1."
-                )
-
-            if bniva_time_anomaly_count > 0:
-                info_parts.append(
-                    f"**{bniva_time_anomaly_count:,} transaksi bank** "
-                    "memiliki timestamp future-time tetapi Journal No. "
-                    "tidak cukup untuk klasifikasi cutoff; transaksi "
-                    "dikarantina sebagai Bank Time Anomaly."
-                )
-
-            st.info(
-                "ℹ️ **Aktivitas Cross-Day BNIVA terdeteksi.**  "
-                + "  \n".join(info_parts)
-            )
-
-            with st.expander(
-                "🔎 Lihat detail aktivitas Cross-Day BNIVA",
-                expanded=False
-            ):
-
-                if not df_bniva_h1_cutoff.empty:
-                    st.markdown(
-                        "### Potential H-1 Cutoff — Bank"
-                    )
-
-                    cutoff_cols = [
-                        col
-                        for col in [
-                            "_TANGGAL_DT",
-                            "KODE_VA",
-                            "BANK_JOURNAL",
-                            "_CREDIT_NUM",
-                            "STATUS_MATCH"
-                        ]
-                        if col in df_bniva_h1_cutoff.columns
-                    ]
-
-                    st.dataframe(
-                        df_bniva_h1_cutoff[cutoff_cols],
-                        use_container_width=True,
-                        hide_index=True
-                    )
-
-                if not df_bniva_h1_retry.empty:
-                    st.markdown(
-                        "### H-1 Retry / Carryover — FMSS"
-                    )
-
-                    retry_cols = [
-                        col
-                        for col in [
-                            "_TANGGAL_DT",
-                            "FMSS_SOURCE_DATETIME",
-                            "KODE_VA",
-                            "NOMINAL_ASLI",
-                            "STATUS_MATCH"
-                        ]
-                        if col in df_bniva_h1_retry.columns
-                    ]
-
-                    st.dataframe(
-                        df_bniva_h1_retry[retry_cols],
-                        use_container_width=True,
-                        hide_index=True
-                    )
-
-                if not df_bniva_time_anomaly.empty:
-                    st.markdown(
-                        "### Bank Time Anomaly"
-                    )
-
-                    anomaly_cols = [
-                        col
-                        for col in [
-                            "_TANGGAL_DT",
-                            "KODE_VA",
-                            "BANK_JOURNAL",
-                            "_CREDIT_NUM",
-                            "STATUS_MATCH"
-                        ]
-                        if col in df_bniva_time_anomaly.columns
-                    ]
-
-                    st.dataframe(
-                        df_bniva_time_anomaly[anomaly_cols],
-                        use_container_width=True,
-                        hide_index=True
-                    )
-
-    # ========================================================
-    # BNIVA - FMSS DELAY / H0 COVERAGE INDICATORS
-    # ========================================================
-
-    if pilihan_bank == "BNIVA":
-
-        bniva_delay_count = len(df_bniva_fmss_delay)
-        bniva_delay_nominal = (
-            df_bniva_fmss_delay["NOMINAL_ASLI"].sum()
-            if (
-                not df_bniva_fmss_delay.empty
-                and "NOMINAL_ASLI" in df_bniva_fmss_delay.columns
-            )
-            else 0
-        )
-
-        if bniva_delay_count > 0:
-            with st.container(border=True):
-                st.metric(
-                    "⏱️ FMSS Delay — BNIVA",
-                    f"{bniva_delay_count:,} Trx",
-                    delta="> 3 menit",
-                    delta_color="off"
-                )
-
-                delay_3_5 = int(bniva_delay_meta.get("delay_3_5_count", 0) or 0)
-                delay_5_10 = int(bniva_delay_meta.get("delay_5_10_count", 0) or 0)
-                delay_gt_10 = int(bniva_delay_meta.get("delay_gt_10_count", 0) or 0)
-                delay_max = bniva_delay_meta.get("delay_max_seconds")
-
-                delay_caption = (
-                    f"Strong match Journal + VA + nominal yang baru tercatat di FMSS "
-                    f"lebih dari 3 menit setelah uang masuk BNI. "
-                    f"Nominal audit: **{format_rupiah(bniva_delay_nominal)}**. "
-                    f"3–5 menit: **{delay_3_5:,}** | "
-                    f"5–10 menit: **{delay_5_10:,}** | "
-                    f">10 menit: **{delay_gt_10:,}**."
-                )
-
-                if delay_max is not None:
-                    delay_caption += (
-                        f" Max observed: **{float(delay_max) / 60:.2f} menit**."
-                    )
-
-                st.caption(delay_caption)
-
-                if (delay_5_10 + delay_gt_10) > 0:
-                    st.warning(
-                        "🟠 **FMSS Delay Spike terdeteksi.** "
-                        f"Ada **{delay_5_10 + delay_gt_10:,} transaksi** dengan delay "
-                        "lebih dari 5 menit. Transaksi tetap berstatus MATCHED; "
-                        "indikator ini ditujukan untuk monitoring potensi komplain."
-                    )
-
-                with st.expander(
-                    f"🔎 Lihat detail FMSS Delay ({bniva_delay_count:,})",
-                    expanded=False
-                ):
-                    delay_cols = [
-                        col
-                        for col in [
-                            "FMSS_BANK_TIME",
-                            "FMSS_POST_TIME",
-                            "FMSS_DELAY_MINUTES",
-                            "KODE_VA",
-                            "FMSS_JOURNAL",
-                            "BANK_JOURNAL",
-                            "NOMINAL_ASLI",
-                            "FMSS_DELAY_SEVERITY",
-                            "MATCH_METHOD",
-                            "MATCH_CONFIDENCE"
-                        ]
-                        if col in df_bniva_fmss_delay.columns
-                    ]
-
-                    delay_display = df_bniva_fmss_delay[delay_cols].copy()
-                    delay_display = delay_display.rename(columns={
-                        "FMSS_BANK_TIME": "WAKTU_BANK",
-                        "FMSS_POST_TIME": "WAKTU_FMSS",
-                        "FMSS_DELAY_MINUTES": "DELAY_MENIT",
-                        "NOMINAL_ASLI": "NOMINAL"
-                    })
-
-                    if "DELAY_MENIT" in delay_display.columns:
-                        delay_display["DELAY_MENIT"] = (
-                            pd.to_numeric(
-                                delay_display["DELAY_MENIT"],
-                                errors="coerce"
-                            ).round(3)
-                        )
-
-                    st.dataframe(
-                        delay_display,
-                        use_container_width=True,
-                        hide_index=True
-                    )
-
-        coverage_gap_count = len(df_bniva_coverage_gap)
-        coverage_gap_nominal = (
-            df_bniva_coverage_gap["NOMINAL_ASLI"].sum()
-            if (
-                not df_bniva_coverage_gap.empty
-                and "NOMINAL_ASLI" in df_bniva_coverage_gap.columns
-            )
-            else 0
-        )
-
-        if coverage_gap_count > 0:
-            bank_start = bniva_coverage_meta.get("bank_coverage_start")
-            trusted_start = bniva_coverage_meta.get("trusted_bank_coverage_start")
-            raw_rows = bniva_coverage_meta.get("bank_raw_row_count")
-            buffer_seconds = bniva_coverage_meta.get("coverage_buffer_seconds")
-
-            info_parts = [
-                f"**{coverage_gap_count:,} transaksi / "
-                f"{format_rupiah(coverage_gap_nominal)}** dipindahkan dari Issue FMSS "
-                "menjadi **Bank File Coverage Gap** karena file mutasi BNI H0 "
-                "tidak mencakup awal hari secara penuh."
-            ]
-
-            if raw_rows:
-                info_parts.append(f"Raw row file BNI: **{int(raw_rows):,}**.")
-            if pd.notna(bank_start):
-                info_parts.append(
-                    "Bank coverage start: **"
-                    f"{pd.Timestamp(bank_start).strftime('%H:%M:%S')} WIB**."
-                )
-            if pd.notna(trusted_start):
-                info_parts.append(
-                    "Trusted bank start setelah dynamic lag buffer: **"
-                    f"{pd.Timestamp(trusted_start).strftime('%H:%M:%S')} WIB**."
-                )
-            if buffer_seconds:
-                info_parts.append(
-                    f"Dynamic buffer: **{int(buffer_seconds)} detik**."
-                )
-
-            st.info(
-                "📄 **BNI File Coverage Gap — H0.**  \n"
-                + "  \n".join(info_parts)
-            )
-
-            with st.expander(
-                f"🔎 Lihat Bank File Coverage Gap ({coverage_gap_count:,})",
-                expanded=False
-            ):
-                gap_cols = [
-                    col
-                    for col in [
-                        "_TANGGAL_DT",
-                        "KODE_VA",
-                        "FMSS_JOURNAL",
-                        "NOMINAL_ASLI",
-                        "STATUS_MATCH",
-                        "COVERAGE_REASON"
-                    ]
-                    if col in df_bniva_coverage_gap.columns
-                ]
-                st.dataframe(
-                    df_bniva_coverage_gap[gap_cols],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-        pending_fmss_count = len(df_bniva_pending_fmss)
-        pending_fmss_nominal = (
-            df_bniva_pending_fmss["_CREDIT_NUM"].sum()
-            if (
-                not df_bniva_pending_fmss.empty
-                and "_CREDIT_NUM" in df_bniva_pending_fmss.columns
-            )
-            else 0
-        )
-
-        if pending_fmss_count > 0:
-            st.info(
-                "⏳ **Pending FMSS Update — BNIVA.**  \n"
-                f"**{pending_fmss_count:,} transaksi / "
-                f"{format_rupiah(pending_fmss_nominal)}** sudah terlihat di mutasi BNI, "
-                "tetapi masih berada di dalam dynamic posting window pada ujung "
-                "snapshot H0. Transaksi tidak dihitung sebagai confirmed Issue Bank."
-            )
-
-            with st.expander(
-                f"🔎 Lihat Pending FMSS Update ({pending_fmss_count:,})",
-                expanded=False
-            ):
-                pending_cols = [
-                    col
-                    for col in [
-                        "_TANGGAL_DT",
-                        "KODE_VA",
-                        "BANK_JOURNAL",
-                        "_CREDIT_NUM",
-                        "STATUS_MATCH",
-                        "PENDING_REASON"
-                    ]
-                    if col in df_bniva_pending_fmss.columns
-                ]
-                st.dataframe(
-                    df_bniva_pending_fmss[pending_cols],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-        if not df_bniva_delay_time_anomaly.empty:
-            st.warning(
-                "🕒 **Matched Time Anomaly — BNIVA.** "
-                f"Ada **{len(df_bniva_delay_time_anomaly):,} transaksi strong match** "
-                "dengan timestamp FMSS lebih awal daripada Post Date bank. "
-                "Transaksi dikeluarkan dari perhitungan FMSS Delay dan tetap "
-                "tersedia pada Excel audit."
-            )
-
-    # ========================================================
-    # MANDIRIVA BANK ISSUE / H-1 / FRESHNESS INDICATOR
-    # ========================================================
-
-    if pilihan_bank == "MANDIRIVA":
-
-        # ----------------------------------------------------
-        # FALSE PREFIX / OUT OF SCOPE - DATA QUALITY CARD
-        # ----------------------------------------------------
-        # Tidak dihitung sebagai Issue Bank maupun Invalid VA, tetapi sengaja
-        # tetap sangat terlihat agar PIC dapat melakukan audit terhadap raw mutasi.
-
-        mandiri_false_prefix_count = len(df_mandiriva_false_prefix)
-        mandiri_false_prefix_nominal = (
-            df_mandiriva_false_prefix["_CREDIT_NUM"].sum()
-            if (
-                not df_mandiriva_false_prefix.empty
-                and "_CREDIT_NUM" in df_mandiriva_false_prefix.columns
-            )
-            else 0
-        )
-
-        if mandiri_false_prefix_count > 0:
-            with st.container(border=True):
-                st.metric(
-                    "⚪ False Prefix / Out of Scope — MANDIRIVA",
-                    f"{mandiri_false_prefix_count:,} Trx",
-                    delta=f"Audit {format_rupiah(mandiri_false_prefix_nominal)}",
-                    delta_color="off"
-                )
-                st.caption(
-                    "Mutasi mengandung substring 888984 tetapi tidak membentuk "
-                    "full VA MANDIRIVA valid 15-19 digit. Tidak dihitung sebagai "
-                    "Issue Bank/Invalid VA, namun tetap ditampilkan untuk audit PIC."
-                )
-
-            with st.expander(
-                f"🔎 Lihat False Prefix / Out of Scope ({mandiri_false_prefix_count:,})",
-                expanded=False
-            ):
-                false_prefix_cols = [
-                    col
-                    for col in [
-                        "_TANGGAL_DT",
-                        "FALSE_PREFIX_FULL_NUMBER",
-                        "_CREDIT_NUM",
-                        "STATUS_MATCH",
-                        "RAW_REMARKS",
-                        "FALSE_PREFIX_REASON"
-                    ]
-                    if col in df_mandiriva_false_prefix.columns
-                ]
-
-                false_prefix_display = (
-                    df_mandiriva_false_prefix[false_prefix_cols].copy()
-                )
-
-                false_prefix_display = false_prefix_display.rename(
-                    columns={
-                        "_TANGGAL_DT": "TANGGAL_BANK",
-                        "FALSE_PREFIX_FULL_NUMBER": "NOMOR_LENGKAP_RAW",
-                        "_CREDIT_NUM": "NOMINAL_BANK",
-                        "RAW_REMARKS": "REMARKS_ASLI",
-                        "FALSE_PREFIX_REASON": "KETERANGAN"
-                    }
-                )
-
-                st.dataframe(
-                    false_prefix_display,
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-        # ----------------------------------------------------
-        # HIGH CONFIDENCE ISSUE BANK
-        # ----------------------------------------------------
-        mandiri_high_issue_count = len(df_selisih_bnk)
-        mandiri_high_issue_nominal = (
-            df_selisih_bnk["_CREDIT_NUM"].sum()
-            if (
-                not df_selisih_bnk.empty
-                and "_CREDIT_NUM" in df_selisih_bnk.columns
-            )
-            else 0
-        )
-
-        if mandiri_high_issue_count > 0:
-            st.error(
-                "🚨 **High Confidence Bank Issue — MANDIRIVA.**  \n"
-                f"Ditemukan **{mandiri_high_issue_count:,} transaksi / "
-                f"{format_rupiah(mandiri_high_issue_nominal)}** yang masuk ke mutasi "
-                "Mandiri tetapi tidak memiliki pasangan FMSS. Transaksi terjadi pada "
-                "window ketika settlement Mandiri sedang berada pada **live regime** "
-                "dan coverage FMSS sudah cukup melewati waktu transaksi, sehingga "
-                "kecil kemungkinan merupakan carryover H-1."
-            )
-
-            with st.expander(
-                f"🚨 Lihat High Confidence Issue Bank ({mandiri_high_issue_count:,})",
-                expanded=True
-            ):
-                high_issue_cols = [
-                    col
-                    for col in [
-                        "_TANGGAL_DT",
-                        "KODE_VA",
-                        "_CREDIT_NUM",
-                        "EXPECTED_FMSS_NOMINAL",
-                        "STATUS_MATCH",
-                        "MANDIRI_LOCAL_MATCH_COUNT",
-                        "MANDIRI_LOCAL_LAG_MEDIAN_SECONDS",
-                        "MANDIRI_GLOBAL_LIVE_LAG_MEDIAN_SECONDS",
-                        "MANDIRI_FMSS_COVERAGE_END"
-                    ]
-                    if col in df_selisih_bnk.columns
-                ]
-
-                st.dataframe(
-                    df_selisih_bnk[high_issue_cols],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-        # ----------------------------------------------------
-        # UNVERIFIED: H-1 CARRYOVER / NEED VERIFICATION
-        # ----------------------------------------------------
-        unverified_status = (
-            df_mandiriva_bank_unverified.get(
-                "STATUS_MATCH",
-                pd.Series("", index=df_mandiriva_bank_unverified.index)
-            ).astype(str)
-            if not df_mandiriva_bank_unverified.empty
-            else pd.Series(dtype="object")
-        )
-
-        mandiri_h1_mask = unverified_status.eq(
-            "POTENTIAL H-1 CARRYOVER - MANDIRIVA"
-        )
-        mandiri_review_mask = unverified_status.eq(
-            "BANK_UNMATCHED_NEED_VERIFICATION - MANDIRIVA"
-        )
-
-        df_mandiriva_h1 = (
-            df_mandiriva_bank_unverified.loc[mandiri_h1_mask].copy()
-            if not df_mandiriva_bank_unverified.empty
-            else pd.DataFrame()
-        )
-        df_mandiriva_need_review = (
-            df_mandiriva_bank_unverified.loc[mandiri_review_mask].copy()
-            if not df_mandiriva_bank_unverified.empty
-            else pd.DataFrame()
-        )
-
-        mandiri_h1_count = len(df_mandiriva_h1)
-        mandiri_h1_nominal = (
-            df_mandiriva_h1["_CREDIT_NUM"].sum()
-            if (
-                not df_mandiriva_h1.empty
-                and "_CREDIT_NUM" in df_mandiriva_h1.columns
-            )
-            else 0
-        )
-
-        if mandiri_h1_count > 0:
-            st.warning(
-                "🟡 **Potential H-1 Carryover — MANDIRIVA.**  \n"
-                f"Terdapat **{mandiri_h1_count:,} transaksi / "
-                f"{format_rupiah(mandiri_h1_nominal)}** yang terjadi pada window "
-                "settlement/backlog. Transaksi tidak dihitung sebagai confirmed "
-                "Issue Bank dan tetap tersedia untuk audit."
-            )
-
-            with st.expander(
-                f"🔎 Lihat Potential H-1 Carryover ({mandiri_h1_count:,})",
-                expanded=False
-            ):
-                h1_cols = [
-                    col
-                    for col in [
-                        "_TANGGAL_DT",
-                        "KODE_VA",
-                        "_CREDIT_NUM",
-                        "EXPECTED_FMSS_NOMINAL",
-                        "STATUS_MATCH",
-                        "MANDIRI_LOCAL_MATCH_COUNT",
-                        "MANDIRI_LOCAL_LAG_MEDIAN_SECONDS",
-                        "MANDIRI_GLOBAL_LIVE_LAG_MEDIAN_SECONDS",
-                        "UNVERIFIED_REASON"
-                    ]
-                    if col in df_mandiriva_h1.columns
-                ]
-
-                st.dataframe(
-                    df_mandiriva_h1[h1_cols],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-        mandiri_review_count = len(df_mandiriva_need_review)
-        mandiri_review_nominal = (
-            df_mandiriva_need_review["_CREDIT_NUM"].sum()
-            if (
-                not df_mandiriva_need_review.empty
-                and "_CREDIT_NUM" in df_mandiriva_need_review.columns
-            )
-            else 0
-        )
-
-        if mandiri_review_count > 0:
-            st.warning(
-                "🟠 **Bank Unmatched — Need Verification — MANDIRIVA.**  \n"
-                f"Terdapat **{mandiri_review_count:,} transaksi / "
-                f"{format_rupiah(mandiri_review_nominal)}** dengan bukti settlement "
-                "regime yang belum cukup untuk menyimpulkan Issue Bank maupun H-1."
-            )
-
-            with st.expander(
-                f"🔎 Lihat Need Verification ({mandiri_review_count:,})",
-                expanded=False
-            ):
-                review_cols = [
-                    col
-                    for col in [
-                        "_TANGGAL_DT",
-                        "KODE_VA",
-                        "_CREDIT_NUM",
-                        "EXPECTED_FMSS_NOMINAL",
-                        "STATUS_MATCH",
-                        "MANDIRI_LOCAL_MATCH_COUNT",
-                        "MANDIRI_LOCAL_LAG_MEDIAN_SECONDS",
-                        "UNVERIFIED_REASON"
-                    ]
-                    if col in df_mandiriva_need_review.columns
-                ]
-
-                st.dataframe(
-                    df_mandiriva_need_review[review_cols],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-        mandiri_pending_count = len(
-            df_mandiriva_pending_bank_update
-        )
-
-        mandiri_pending_nominal = (
-            df_mandiriva_pending_bank_update["NOMINAL_ASLI"].sum()
-            if (
-                not df_mandiriva_pending_bank_update.empty
-                and "NOMINAL_ASLI" in df_mandiriva_pending_bank_update.columns
-            )
-            else 0
-        )
-
-        if mandiri_pending_count > 0:
-
-            bank_snapshot = mandiriva_freshness_meta.get(
-                "bank_snapshot"
-            )
-
-            fmss_snapshot = mandiriva_freshness_meta.get(
-                "fmss_snapshot"
-            )
-
-            trusted_end = mandiriva_freshness_meta.get(
-                "trusted_fmss_end"
-            )
-
-            safety_seconds = mandiriva_freshness_meta.get(
-                "safety_window_seconds"
-            )
-
-            lag_median = mandiriva_freshness_meta.get(
-                "observed_lag_median_seconds"
-            )
-
-            lag_p95 = mandiriva_freshness_meta.get(
-                "observed_lag_p95_seconds"
-            )
-
-            gap_seconds = mandiriva_freshness_meta.get(
-                "snapshot_gap_seconds"
-            )
-
-            info_lines = [
-                f"**{mandiri_pending_count:,} transaksi / "
-                f"{format_rupiah(mandiri_pending_nominal)}** ditahan sebagai "
-                "**Pending Bank Update** dan tidak dihitung sebagai Issue FMSS."
-            ]
-
-            if pd.notna(bank_snapshot):
-                info_lines.append(
-                    "Snapshot Mandiri: "
-                    f"**{pd.Timestamp(bank_snapshot).strftime('%d %B %Y %H:%M:%S')}**."
-                )
-
-            if pd.notna(fmss_snapshot):
-                info_lines.append(
-                    "Snapshot FMSS: "
-                    f"**{pd.Timestamp(fmss_snapshot).strftime('%d %B %Y %H:%M:%S')}**."
-                )
-
-            if gap_seconds is not None and gap_seconds > 0:
-                gap_minutes = gap_seconds / 60
-                info_lines.append(
-                    f"FMSS lebih fresh sekitar **{gap_minutes:.1f} menit** dibanding "
-                    "file mutasi Mandiri."
-                )
-
-            if pd.notna(trusted_end):
-                info_lines.append(
-                    "Trusted FMSS End: "
-                    f"**{pd.Timestamp(trusted_end).strftime('%H:%M:%S')} WIB**."
-                )
-
-            if safety_seconds is not None:
-                info_lines.append(
-                    f"Safety window H0: **{int(safety_seconds)} detik**."
-                )
-
-            if lag_median is not None and lag_p95 is not None:
-                info_lines.append(
-                    "Observed posting lag Mandiri dari transaksi matched: "
-                    f"median **{lag_median:.1f} detik**, P95 **{lag_p95:.1f} detik**."
-                )
-
-            st.info(
-                "⏳ **Coverage H0 MANDIRIVA belum seimbang.**  \n"
-                + "  \n".join(info_lines)
-            )
-
-            with st.expander(
-                f"🔎 Lihat Pending Bank Update ({mandiri_pending_count:,})",
-                expanded=False
-            ):
-
-                pending_cols = [
-                    col
-                    for col in [
-                        "_TANGGAL_DT",
-                        "KODE_VA",
-                        "NOMINAL_ASLI",
-                        "EXPECTED_BANK",
-                        "STATUS_MATCH",
-                        "PENDING_REASON"
-                    ]
-                    if col in df_mandiriva_pending_bank_update.columns
-                ]
-
-                st.dataframe(
-                    df_mandiriva_pending_bank_update[pending_cols],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-
-
-    # ========================================================
-    # ALL VA - DYNAMIC POSTING PERFORMANCE
-    # ========================================================
-    # Observability only. Tidak mengubah hasil matching/issue.
-
+    st.subheader(f"🎯 Rekonsiliasi {pilihan_bank}")
+    ui_mode = st.session_state.get('recon_mode', '')
+    st.caption(f"Periode: {safe_date_string(st.session_state.recon_dates)} · {ui_mode} · Adaptive UI")
+
+    def _ui_partition(frame):
+        # Display buckets only: original statuses, summary and export stay intact.
+        status = frame.get('STATUS_MATCH', pd.Series('', index=frame.index)).fillna('').astype(str).str.upper()
+        pending_mask = status.str.contains(r'PENDING|UNVERIFIED|NEED[_ ]VERIFICATION|POTENTIAL H-1', regex=True)
+        review_mask = ~pending_mask & status.str.contains(r'AMBIGUOUS|MISMATCH|CONFLICT|REVIEW|ANOMALY', regex=True)
+        return frame.loc[~(pending_mask | review_mask)], frame.loc[pending_mask], frame.loc[review_mask]
+
+    def _ui_nominal(frame, field):
+        return frame[field].sum() if not frame.empty and field in frame.columns else 0
+
+    def _ui_table(title, frame, field=None, expanded=False, note=None):
+        if frame.empty:
+            return
+        with st.expander(f"{title} ({len(frame):,})", expanded=expanded):
+            if field: st.caption(format_rupiah(_ui_nominal(frame, field)))
+            if note: st.caption(note)
+            st.dataframe(frame, use_container_width=True, hide_index=True)
+
+    ui_issue_f, ui_pending_f, ui_review_f = _ui_partition(df_selisih_int)
+    ui_issue_b, ui_pending_b, ui_review_b = _ui_partition(df_selisih_bnk)
+    ui_pf = [('Pending FMSS Only — verifikasi Bank', ui_pending_f)]
+    ui_pb = [('Pending Bank Only — verifikasi FMSS', ui_pending_b)]
+    ui_review = [('FMSS — mismatch / conflict / ambiguous', ui_review_f, 'NOMINAL_ASLI'),
+                 ('Bank — mismatch / conflict / ambiguous', ui_review_b, '_CREDIT_NUM'),
+                 ('FMSS Invalid VA', df_invalid_int, None), ('Bank Invalid VA', df_invalid_bnk, None)]
+    ui_scope = []
+    ui_matched_anomalies = []
+    ui_meta = []
+    ui_quality = []
+    ui_notes = []
+    if pilihan_bank == 'BNIVA':
+        ui_pf.append(('Bank File Coverage Gap — verifikasi mutasi BNI', df_bniva_coverage_gap))
+        ui_pb.append(('Pending FMSS Update — dynamic window', df_bniva_pending_fmss))
+        ui_review.extend([('Potential H-1 Cutoff — Bank', df_bniva_h1_cutoff, '_CREDIT_NUM'),
+                          ('H-1 Retry / Carryover — FMSS', df_bniva_h1_retry, 'NOMINAL_ASLI'),
+                          ('Bank Time Anomaly', df_bniva_time_anomaly, '_CREDIT_NUM')])
+        ui_matched_anomalies.extend([('FMSS Delay > 3 menit — strong matched', df_bniva_fmss_delay, 'NOMINAL_ASLI'),
+                                     ('Matched Time Anomaly — dikeluarkan dari latency', df_bniva_delay_time_anomaly, 'NOMINAL_ASLI')])
+        ui_meta.extend([('BNIVA Delay', bniva_delay_meta), ('BNIVA Coverage', bniva_coverage_meta)])
+    elif pilihan_bank == 'MANDIRIVA':
+        ui_pf.append(('Pending Bank Update — trusted window', df_mandiriva_pending_bank_update))
+        # Preserve all statuses, including unforeseen ones, in the original frame.
+        ui_pb.append(('Potential H-1 / Need Verification — Mandiri', df_mandiriva_bank_unverified))
+        ui_scope.append(('False Prefix / Out of Scope — Mandiri', df_mandiriva_false_prefix, '_CREDIT_NUM'))
+        ui_meta.append(('Mandiri Freshness', mandiriva_freshness_meta))
+    elif pilihan_bank == 'PERMATAVA':
+        ui_pf.append(('Pending Bank Coverage Review — Permata', df_permata_pending_fmss))
+        ui_pb.append(('Pending FMSS Update — Permata', df_permata_pending_bank))
+        ui_scope.append(('Kredit non-FASPAY — dikeluarkan dari pool', df_permata_non_faspay, '_CREDIT_NUM'))
+        ui_meta.append(('Permata Coverage & Balance', permata_coverage_meta))
+        if permata_coverage_meta.get('balance_check') not in ('PASS', 'NOT_AVAILABLE', None):
+            ui_quality.append(f"Kontrol saldo/total mutasi Permata: {permata_coverage_meta.get('balance_check')}")
+        if ui_mode == 'H0':
+            ui_notes.append('Jam snapshot Bank Permata belum terverifikasi; last transaction bukan bukti coverage.')
+    if pilihan_bank == 'BCAVA' and not ui_pending_f.empty:
+        ui_notes.append('Pending cutoff BCA: periksa report setelah cut-off.')
+
+    ui_pending_count = sum(len(frame) for _, frame in ui_pf + ui_pb)
+    ui_review_count = sum(len(frame) for _, frame, _ in ui_review)
+    ui_issue_count = len(ui_issue_f) + len(ui_issue_b)
+    ui_invalid_count = len(df_invalid_int) + len(df_invalid_bnk)
+    a, b, c, d = st.columns(4)
+    a.metric('✅ Matched', f"{summary['matched_count']:,} Trx")
+    b.metric('Issue FMSS', f'{len(ui_issue_f):,} Trx')
+    c.metric('Issue Bank', f'{len(ui_issue_b):,} Trx')
+    d.metric('Pending', f'{ui_pending_count:,} Trx')
+    if ui_issue_count or ui_pending_count or ui_review_count or ui_quality:
+        parts = []
+        if ui_issue_count: parts.append(f'{ui_issue_count:,} issue / kandidat sesuai status engine')
+        if ui_pending_count: parts.append(f'{ui_pending_count:,} pending')
+        if ui_review_count: parts.append(f'{ui_review_count:,} record review (termasuk {ui_invalid_count:,} invalid VA)')
+        parts.extend(ui_quality)
+        message = 'Perlu tindak lanjut: ' + '; '.join(parts) + '. Verifikasi sesuai SLA Ops.'
+        if ui_issue_count or ui_review_count or ui_quality: st.error(message)
+        else: st.warning(message)
+    elif summary['matched_count']:
+        st.success('Tidak ada issue/pending/review pada hasil engine yang tersedia. Cakupan file tetap perlu diperhatikan.')
+    else:
+        st.info('Tidak ada transaksi matched pada data yang tersedia; bukan bukti kedua sumber lengkap.')
+    if ui_mode in ('H0', 'MIXED'):
+        ui_notes.insert(0, f'H0 / intraday bersifat provisional. Waktu sistem: {st.session_state.get("recon_now_label", "-")}')
+    if ui_notes: st.caption(' · '.join(ui_notes))
+
+    # Original observability calculations, unchanged.
     posting_performance = calculate_posting_performance(
         df_matched,
         pilihan_bank
@@ -14055,553 +13226,97 @@ if st.session_state.sudah_diproses:
         recon_mode=st.session_state.get("recon_mode", "")
     )
 
-    if posting_regime.get("available"):
-        normal_stats = posting_regime.get("normal", {})
-        settlement_stats = posting_regime.get("settlement", {})
-        outlier_stats = posting_regime.get("outlier", {})
-        total_perf = (
-            posting_regime.get("normal_count", 0)
-            + posting_regime.get("settlement_count", 0)
-            + posting_regime.get("outlier_count", 0)
-        )
+    def _ui_perf_line(stats):
+        return ' · '.join(f'{label} **{format_duration_compact(stats.get(key))}**' for label, key in [('Avg','average_seconds'),('Median','median_seconds'),('P95','p95_seconds'),('Fastest','fastest_seconds'),('Slowest','slowest_seconds')])
 
-        with st.container(border=True):
-            st.markdown("**⚡ Normal Posting Performance**")
-            if normal_stats.get("count", 0) > 0:
-                st.markdown(
-                    f"Avg **{format_duration_compact(normal_stats.get('average_seconds'))}** · "
-                    f"Median **{format_duration_compact(normal_stats.get('median_seconds'))}** · "
-                    f"P95 **{format_duration_compact(normal_stats.get('p95_seconds'))}** · "
-                    f"Fastest **{format_duration_compact(normal_stats.get('fastest_seconds'))}** · "
-                    f"Slowest **{format_duration_compact(normal_stats.get('slowest_seconds'))}**"
-                )
-                normal_share = (
-                    posting_regime.get("normal_count", 0) / total_perf * 100
-                    if total_perf > 0 else 0
-                )
-                st.caption(
-                    f"Basis **{posting_regime.get('normal_count', 0):,} transaksi** "
-                    f"(**{normal_share:.1f}%** dari sampel performa). "
-                    "Baseline dan batas slow dihitung otomatis dari distribusi latency hari ini."
-                )
-            else:
-                st.caption("Belum ada transaksi yang dapat membentuk baseline normal.")
-
-        if posting_regime.get("settlement_detected"):
-            confidence = posting_regime.get("confidence", "MEDIUM")
-            score_pct = posting_regime.get("confidence_score", 0) * 100
-            provisional = posting_regime.get("provisional", False)
-            settlement_title = "🌙 Inferred Settlement / Cutoff Pattern"
-            if provisional:
-                settlement_title += " — H0 Provisional"
-
-            with st.container(border=True):
-                st.markdown(f"**{settlement_title}**")
-                st.markdown(
-                    f"**{posting_regime.get('settlement_count', 0):,} trx** · "
-                    f"Median **{format_duration_compact(settlement_stats.get('median_seconds'))}** · "
-                    f"P95 **{format_duration_compact(settlement_stats.get('p95_seconds'))}** · "
-                    f"Slowest **{format_duration_compact(settlement_stats.get('slowest_seconds'))}**"
-                )
-                st.markdown(
-                    f"{posting_regime.get('source_side', 'Source')} window "
-                    f"**{_format_time_window(posting_regime.get('source_window_start'), posting_regime.get('source_window_end'))}** · "
-                    f"{posting_regime.get('release_side', 'Release')} release "
-                    f"**{_format_time_window(posting_regime.get('release_window_start'), posting_regime.get('release_window_end'))}**"
-                )
-                st.caption(
-                    f"Pattern confidence **{confidence} ({score_pct:.0f}%)**. "
-                    "Window diinfer otomatis dari pola latency matched hari ini, bukan dari jam cutoff resmi/hardcode bank."
-                )
-
-                regime_frame = posting_regime.get("frame", pd.DataFrame())
-                settlement_detail = regime_frame[
-                    regime_frame.get("PERFORMANCE_CLASS", pd.Series(dtype=str)).eq("INFERRED_SETTLEMENT")
-                ].copy() if not regime_frame.empty else pd.DataFrame()
-
-                if not settlement_detail.empty:
-                    with st.expander(
-                        f"🔎 Lihat detail inferred settlement ({len(settlement_detail):,})",
-                        expanded=False
-                    ):
-                        settlement_detail["LATENCY"] = settlement_detail[
-                            "POSTING_LATENCY_SECONDS"
-                        ].apply(format_duration_compact)
-                        settlement_cols = [
-                            col for col in [
-                                "KODE_VA",
-                                "POSTING_SOURCE_DATETIME",
-                                "POSTING_RELEASE_DATETIME",
-                                "LATENCY",
-                                "MATCH_METHOD",
-                                "MATCH_CONFIDENCE",
-                            ] if col in settlement_detail.columns
-                        ]
-                        st.dataframe(
-                            settlement_detail[settlement_cols],
-                            use_container_width=True,
-                            hide_index=True
-                        )
-
-        if posting_regime.get("outlier_count", 0) > 0:
-            with st.container(border=True):
-                st.markdown("**⚠️ Other Posting Outliers**")
-                st.markdown(
-                    f"**{posting_regime.get('outlier_count', 0):,} trx** · "
-                    f"Median **{format_duration_compact(outlier_stats.get('median_seconds'))}** · "
-                    f"Slowest **{format_duration_compact(outlier_stats.get('slowest_seconds'))}**"
-                )
-                st.caption(
-                    "Transaksi lambat ini tidak memiliki evidence cluster/release concentration "
-                    "yang cukup untuk diklasifikasikan sebagai settlement."
-                )
-
-        if posting_performance.get("excluded_cross_day", 0) > 0:
-            st.caption(
-                f"Posting Performance hanya memakai same-day. Cross-day yang dikeluarkan: "
-                f"**{posting_performance.get('excluded_cross_day', 0):,}**."
-            )
-        if posting_performance.get("excluded_time_anomaly", 0) > 0:
-            st.caption(
-                f"Time anomaly yang dikeluarkan: "
-                f"**{posting_performance.get('excluded_time_anomaly', 0):,}**."
-            )
-        if posting_performance.get("excluded_duplicate_pairing", 0) > 0:
-            st.caption(
-                f"Duplicate pairing BRIVA tidak dipakai untuk latency: "
-                f"**{posting_performance.get('excluded_duplicate_pairing', 0):,}**."
-            )
-
+    if posting_regime.get('available'):
+        normal_stats = posting_regime.get('normal', {})
+        st.markdown('**⚡ Normal Posting Performance**')
+        if normal_stats.get('count', 0):
+            st.markdown(_ui_perf_line(normal_stats))
+            st.caption(f"Basis {posting_regime.get('normal_count', 0):,} transaksi normal; detail dan pengecualian tersedia di bawah.")
+        else: st.caption('Belum ada baseline normal yang cukup.')
+        if posting_regime.get('settlement_detected'):
+            st.warning(f"Inferred Settlement / Cutoff Pattern: {posting_regime.get('settlement_count', 0):,} matched; median {format_duration_compact(posting_regime.get('settlement', {}).get('median_seconds'))}. Pola inferensi, bukan cutoff resmi." + (' H0 provisional.' if posting_regime.get('provisional') else ''))
+        if posting_regime.get('outlier_count', 0):
+            st.warning(f"Other Posting Outliers: {posting_regime['outlier_count']:,} matched; lihat detail performansi.")
     elif pilihan_bank in POSTING_PERFORMANCE_SUPPORTED_VA:
-        with st.container(border=True):
-            st.markdown("**⚡ Posting Performance**")
-            diagnostic_parts = [
-                f"Matched input: **{posting_performance.get('matched_input_count', 0):,}**",
-                f"timestamp valid: **{posting_performance.get('valid_timestamp_count', 0):,}**",
-                f"same-day: **{posting_performance.get('same_day_count', 0):,}**",
-                f"time anomaly: **{posting_performance.get('excluded_time_anomaly', 0):,}**",
-            ]
-            if posting_performance.get("excluded_duplicate_pairing", 0) > 0:
-                diagnostic_parts.append(
-                    f"duplicate pairing excluded: **{posting_performance.get('excluded_duplicate_pairing', 0):,}**"
-                )
-            st.caption(
-                "Belum ada sampel latency yang lolos guard Posting Performance. "
-                + " · ".join(diagnostic_parts)
-                + ". Ini tidak mengubah hasil rekonsiliasi; hanya statistik latency yang belum dapat dihitung."
-            )
-
-    # ========================================================
-    # MATCH RATE
-    # ========================================================
-
-    total_fmss_valid = (
-        len(df_matched)
-        + len(df_selisih_int)
-    )
-
-    total_bank_valid = (
-        len(df_matched)
-        + len(df_selisih_bnk)
-    )
-
-    fmss_match_rate = (
-        len(df_matched)
-        / total_fmss_valid
-        * 100
-        if total_fmss_valid > 0
-        else 0
-    )
-
-    bank_match_rate = (
-        len(df_matched)
-        / total_bank_valid
-        * 100
-        if total_bank_valid > 0
-        else 0
-    )
-
-    st.divider()
-
-    r1, r2 = st.columns(2)
-
-    fmss_rate_label = "📈 Match Rate FMSS"
-
-    if (
-        pilihan_bank == "MANDIRIVA"
-        and not df_mandiriva_pending_bank_update.empty
-    ) or (
-        pilihan_bank == "PERMATAVA"
-        and not df_permata_pending_fmss.empty
-    ) or (
-        pilihan_bank == "BNIVA"
-        and not df_bniva_coverage_gap.empty
-    ):
-        fmss_rate_label = "📈 Match Rate FMSS (Trusted Window)"
-
-    r1.metric(
-        fmss_rate_label,
-        f"{fmss_match_rate:.4f}%"
-    )
-
-    bank_rate_label = "📈 Match Rate Bank"
-
-    if (
-        pilihan_bank == "MANDIRIVA"
-        and not df_mandiriva_bank_unverified.empty
-    ) or (
-        pilihan_bank == "BNIVA"
-        and not df_bniva_pending_fmss.empty
-    ):
-        bank_rate_label = "📈 Match Rate Bank (Verified Scope)"
-
-    r2.metric(
-        bank_rate_label,
-        f"{bank_match_rate:.4f}%"
-    )
-
-    # ========================================================
-    # NOMINAL SUMMARY
-    # ========================================================
-
-    st.subheader(
-        "💰 Ringkasan Nominal"
-    )
-
-    n1, n2, n3 = st.columns(3)
-
-    n1.metric(
-        "Matched",
-        format_rupiah(
-            summary["matched_nominal"]
-        )
-    )
-
-    n2.metric(
-        "Issue FMSS",
-        format_rupiah(
-            summary["fmss_only_nominal"]
-        )
-    )
-
-    n3.metric(
-        "Issue Bank",
-        format_rupiah(
-            summary["bank_only_nominal"]
-        )
-    )
-
-    # ========================================================
-    # ISSUE FMSS / BANK
-    # ========================================================
-
-    st.divider()
-
-    col_issue1, col_issue2 = st.columns(2)
-
-    # ========================================================
-    # ISSUE FMSS
-    # ========================================================
-
-    with col_issue1:
-
-        st.subheader(
-            "🚨 Issue FMSS"
-        )
-
-        if not df_selisih_int.empty:
-
-            # ====================================================
-            # INFO KHUSUS BCAVA - PENDING CUTOFF
-            # ====================================================
-            # Tidak mengubah logic matching. Bagian ini hanya memberi
-            # konteks kepada PIC jika report BCA setelah cut-off belum
-            # ikut di-upload.
-
-            if (
-                pilihan_bank == "BCAVA"
-                and "STATUS_MATCH" in df_selisih_int.columns
-            ):
-
-                pending_cutoff_mask = (
-                    df_selisih_int["STATUS_MATCH"]
-                    .astype(str)
-                    .eq("PENDING_CUTOFF - BCAVA")
-                )
-
-                pending_cutoff_count = int(
-                    pending_cutoff_mask.sum()
-                )
-
-                if pending_cutoff_count > 0:
-
-                    st.caption(
-                        f"⚠️ **{pending_cutoff_count:,} transaksi FMSS belum memiliki "
-                        f"pasangan pada report BCA yang tersedia. Mohon dipastikan "
-                        f"kembali bahwa file yang diunggah telah mengikutkan file "
-                        f"setelah cut-off bank.**"
-                    )
-
-            display_int = pd.DataFrame()
-
-            display_int["KODE VA"] = (
-                df_selisih_int["KODE_VA"]
-            )
-
-            display_int["JENIS VA"] = (
-                df_selisih_int["JENIS_VA"]
-            )
-
-            display_int["NOMINAL"] = (
-                df_selisih_int["NOMINAL_ASLI"]
-            )
-
-            display_int["EXPECTED BANK"] = (
-                df_selisih_int["EXPECTED_BANK"]
-            )
-
-            # Gunakan status asli dari engine.
-            # Khusus BCAVA, transaksi setelah coverage bank terakhir
-            # dapat tampil sebagai PENDING_CUTOFF - BCAVA, bukan
-            # langsung dianggap confirmed FMSS_ONLY.
-            if "STATUS_MATCH" in df_selisih_int.columns:
-
-                display_int["ISSUE"] = (
-                    df_selisih_int["STATUS_MATCH"]
-                )
-
-            else:
-
-                display_int["ISSUE"] = (
-                    "FMSS_ONLY"
-                )
-
-            st.dataframe(
-                display_int,
-                use_container_width=True,
-                hide_index=True
-            )
-
-        else:
-
-            if (
-                pilihan_bank == "MANDIRIVA"
-                and not df_mandiriva_pending_bank_update.empty
-            ):
-
-                st.info(
-                    "Tidak ada **confirmed Issue FMSS** di dalam trusted window. "
-                    f"Sebanyak **{len(df_mandiriva_pending_bank_update):,} transaksi** "
-                    "masih berstatus **Pending Bank Update** karena coverage file bank "
-                    "lebih tertinggal / masih berada dalam safety window H0."
-                )
-
-            elif pilihan_bank == "PERMATAVA" and not df_permata_pending_fmss.empty:
-                st.info(
-                    "Tidak ada Issue FMSS pada window yang dapat dievaluasi. "
-                    f"Sebanyak {len(df_permata_pending_fmss):,} transaksi masih "
-                    "Pending Bank Coverage Review (H0)."
-                )
-            elif pilihan_bank == "BNIVA" and not df_bniva_coverage_gap.empty:
-                st.info(
-                    "Tidak ada confirmed Issue FMSS di dalam trusted bank coverage. "
-                    f"Sebanyak **{len(df_bniva_coverage_gap):,} transaksi** dipisahkan "
-                    "sebagai **BNI File Coverage Gap** karena file bank H0 terpotong."
-                )
-            else:
-
-                st.success(
-                    "Tidak ada issue FMSS. "
-                    "Semua transaksi FMSS memiliki pasangan bank."
-                )
-
-    # ========================================================
-    # ISSUE BANK
-    # ========================================================
-
-    with col_issue2:
-
-        st.subheader(
-            "🚨 Issue Bank"
-        )
-
-        if not df_selisih_bnk.empty:
-
-            display_bnk = pd.DataFrame()
-
-            display_bnk["KODE VA"] = (
-                df_selisih_bnk["KODE_VA"]
-            )
-
-            display_bnk["JENIS VA"] = (
-                df_selisih_bnk["JENIS_VA"]
-            )
-
-            display_bnk["NOMINAL"] = (
-                df_selisih_bnk["_CREDIT_NUM"]
-            )
-
-            display_bnk["SOURCE BANK"] = (
-                df_selisih_bnk["SOURCE_BANK"]
-            )
-
-            display_bnk["TYPE"] = (
-                df_selisih_bnk["_BANK_TYPE"]
-            )
-
-            display_bnk["ISSUE"] = (
-                df_selisih_bnk["STATUS_MATCH"]
-            )
-
-            st.dataframe(
-                display_bnk,
-                use_container_width=True,
-                hide_index=True
-            )
-
-        else:
-            if (
-                pilihan_bank == "MANDIRIVA"
-                and not df_mandiriva_bank_unverified.empty
-            ):
-                status_review = df_mandiriva_bank_unverified.get(
-                    "STATUS_MATCH",
-                    pd.Series("", index=df_mandiriva_bank_unverified.index)
-                ).astype(str)
-                h1_count_info = int(
-                    status_review.eq("POTENTIAL H-1 CARRYOVER - MANDIRIVA").sum()
-                )
-                review_count_info = int(
-                    status_review.eq("BANK_UNMATCHED_NEED_VERIFICATION - MANDIRIVA").sum()
-                )
-                st.info(
-                    "Tidak ada **confirmed Issue Bank**. "
-                    f"Potential H-1: **{h1_count_info:,} trx**; "
-                    f"Need Verification: **{review_count_info:,} trx**."
-                )
-            elif pilihan_bank == "PERMATAVA" and not df_permata_pending_bank.empty:
-                st.info(f"Tidak ada Issue Bank pada trusted window; "
-                        f"{len(df_permata_pending_bank):,} transaksi masih Pending FMSS Update (H0).")
-            elif pilihan_bank == "BNIVA" and not df_bniva_pending_fmss.empty:
-                st.info(
-                    "Tidak ada confirmed Issue Bank. "
-                    f"Sebanyak **{len(df_bniva_pending_fmss):,} transaksi** masih "
-                    "berstatus **Pending FMSS Update** pada dynamic posting window H0."
-                )
-            else:
-                st.success(
-                    "Tidak ada issue Bank. "
-                    "Semua transaksi bank memiliki pasangan FMSS."
-                )
-
-    # ========================================================
-    # INVALID VA
-    # ========================================================
-
-    st.divider()
-
-    with st.expander(
-        "⚠️ Transaksi dengan VA Tidak Teridentifikasi",
-        expanded=False
-    ):
-
-        iv1, iv2 = st.columns(2)
-
-        # ----------------------------------------------------
-        # INVALID FMSS
-        # ----------------------------------------------------
-
-        with iv1:
-
-            st.markdown(
-                "### FMSS Invalid VA"
-            )
-
-            if not df_invalid_int.empty:
-
-                cols = [
-                    col
-                    for col in [
-                        col_tanggal_int,
-                        col_nominal_int,
-                        col_keterangan_int
-                    ]
-                    if col in df_invalid_int.columns
-                ]
-
-                st.dataframe(
-                    df_invalid_int[cols],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-            else:
-
-                st.success(
-                    "Tidak ada FMSS invalid VA."
-                )
-
-        # ----------------------------------------------------
-        # INVALID BANK
-        # ----------------------------------------------------
-
-        with iv2:
-
-            st.markdown(
-                "### Bank Invalid VA"
-            )
-
-            if not df_invalid_bnk.empty:
-
-                invalid_cols = []
-
-                for col in [
-                    "_TANGGAL_DT",
-                    "_BANK_TYPE",
-                    "SOURCE_BANK"
-                ]:
-
-                    if col in df_invalid_bnk.columns:
-
-                        invalid_cols.append(
-                            col
-                        )
-
-                if "KODE_VA" in df_invalid_bnk.columns:
-
-                    invalid_cols.append(
-                        "KODE_VA"
-                    )
-
-                if "_CREDIT_NUM" in df_invalid_bnk.columns:
-
-                    invalid_cols.append(
-                        "_CREDIT_NUM"
-                    )
-
-                st.dataframe(
-                    df_invalid_bnk[
-                        invalid_cols
-                    ],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-            else:
-
-                st.success(
-                    "Tidak ada Bank invalid VA."
-                )
-
-    # ========================================================
-    # DOWNLOAD REPORT
-    # ========================================================
-
-    st.divider()
-
-    st.subheader(
-        "📥 Download Laporan"
-    )
+        st.markdown('**⚡ Posting Performance**')
+        st.caption('Belum ada sampel latency yang lolos guard; lihat detail performansi.')
+    if any(not frame.empty for _, frame, _ in ui_matched_anomalies):
+        st.warning('Performa matched memerlukan review: ' + ' · '.join(f'{label}: {len(frame):,}' for label, frame, _ in ui_matched_anomalies if not frame.empty))
+
+    st.markdown('**💰 Ringkasan Nominal**')
+    a,b,c = st.columns(3)
+    a.metric('Matched', format_rupiah(summary['matched_nominal']))
+    b.metric('Issue FMSS', format_rupiah(_ui_nominal(ui_issue_f, 'NOMINAL_ASLI')))
+    c.metric('Issue Bank', format_rupiah(_ui_nominal(ui_issue_b, '_CREDIT_NUM')))
+    if ui_issue_count:
+        st.caption('Issue mengikuti status asli engine, termasuk Bank Only Candidate bila ada; bukan seluruhnya terkonfirmasi.')
+    if ui_pending_count or ui_review_count or ui_scope:
+        if any(not frame.empty for _, frame in ui_pf + ui_pb) or ui_issue_count:
+            left, right = st.columns(2)
+            with left:
+                st.markdown('**🚨 FMSS Only**')
+                _ui_table('Issue FMSS', ui_issue_f, 'NOMINAL_ASLI', True)
+                for label, frame in ui_pf: _ui_table(label, frame, 'NOMINAL_ASLI', True)
+                if ui_issue_f.empty and not any(not f.empty for _,f in ui_pf): st.caption('Tidak ada issue atau pending FMSS.')
+            with right:
+                st.markdown('**🚨 Bank Only**')
+                _ui_table('Issue Bank', ui_issue_b, '_CREDIT_NUM', True)
+                for label, frame in ui_pb: _ui_table(label, frame, '_CREDIT_NUM', True)
+                if ui_issue_b.empty and not any(not f.empty for _,f in ui_pb): st.caption('Tidak ada issue atau pending Bank.')
+    elif ui_issue_count:
+        left, right = st.columns(2)
+        with left: _ui_table('Issue FMSS', ui_issue_f, 'NOMINAL_ASLI', True)
+        with right: _ui_table('Issue Bank', ui_issue_b, '_CREDIT_NUM', True)
+    for label, frame, field in ui_review:
+        _ui_table(label, frame, field, True)
+    if not df_matched.empty:
+        _ui_table('Lihat Matched Detail', df_matched, 'NOMINAL_ASLI')
+    for label, frame, field in ui_scope:
+        _ui_table(label, frame, field, False, 'Bukan issue atau pending target; tersedia untuk audit.')
+
+    if pilihan_bank in POSTING_PERFORMANCE_SUPPORTED_VA:
+        with st.expander('Detail Posting Performance', expanded=False):
+            if posting_regime.get('available'):
+                st.markdown('**Normal / Settlement / Outliers**')
+                for label,key in [('Normal','normal'),('Inferred Settlement','settlement'),('Other Outliers','outlier')]:
+                    stats=posting_regime.get(key,{})
+                    if stats.get('count',0): st.markdown(f"{label}: {stats['count']:,} Trx · " + _ui_perf_line(stats))
+                if posting_regime.get('settlement_detected'):
+                    st.caption(f"Pattern confidence {posting_regime.get('confidence','-')} ({posting_regime.get('confidence_score',0)*100:.0f}%). {posting_regime.get('source_side','Source')} window {_format_time_window(posting_regime.get('source_window_start'),posting_regime.get('source_window_end'))} · {posting_regime.get('release_side','Release')} release {_format_time_window(posting_regime.get('release_window_start'),posting_regime.get('release_window_end'))}. Bukan cutoff resmi.")
+                perf_frame=posting_regime.get('frame',pd.DataFrame())
+                if not perf_frame.empty: st.dataframe(perf_frame,use_container_width=True,hide_index=True)
+            if posting_performance.get('sample_count',0):
+                st.markdown('**Posting Performance — sampel sesuai guard lama**')
+                st.markdown(_ui_perf_line(posting_performance))
+            for label,frame,field in ui_matched_anomalies:
+                if not frame.empty:
+                    st.markdown(f'**{label} ({len(frame):,}) · {format_rupiah(_ui_nominal(frame,field))}**')
+                    st.dataframe(frame,use_container_width=True,hide_index=True)
+            diag={k:str(v) for k,v in posting_performance.items() if not isinstance(v,pd.DataFrame)}
+            st.dataframe(pd.DataFrame(list(diag.items()),columns=['Metric','Value']),use_container_width=True,hide_index=True)
+
+    # Original denominators retained for Excel audit, even when UI buckets differ.
+    total_fmss_valid = len(df_matched) + len(df_selisih_int)
+    total_bank_valid = len(df_matched) + len(df_selisih_bnk)
+    fmss_match_rate = len(df_matched) / total_fmss_valid * 100 if total_fmss_valid > 0 else 0
+    bank_match_rate = len(df_matched) / total_bank_valid * 100 if total_bank_valid > 0 else 0
+    with st.expander('Informasi Teknis & Coverage', expanded=False):
+        st.caption(f'Match Rate (basis engine lama): FMSS {fmss_match_rate:.4f}% · Bank {bank_match_rate:.4f}%. Bukan bukti coverage lengkap; pool yang dipisahkan engine dapat berada di luar denominator.')
+        st.caption(f"Ringkasan asli Excel: FMSS Only {summary['fmss_only_count']:,} · Bank Only {summary['bank_only_count']:,} · Invalid VA {ui_invalid_count:,}. Dashboard memisahkan status pending/review dari issue untuk kejelasan; klasifikasi asli dan Excel tidak berubah.")
+        for label, metadata in ui_meta:
+            if metadata:
+                st.markdown(f'**{label}**')
+                st.dataframe(pd.DataFrame([(k,str(v)) for k,v in metadata.items()],columns=['Metric','Value']),use_container_width=True,hide_index=True)
+        if pilihan_bank == 'BCAVA':
+            st.caption('Pending cutoff membutuhkan report BCA setelah cut-off. Status asli tetap tersedia pada Excel ISSUE_FMSS.')
+        if pilihan_bank == 'BNIVA':
+            st.caption('Cross-day, retry, time anomaly dan coverage gap mengikuti klasifikasi asli BNIVA; jangan melakukan atribusi sebelum verifikasi.')
+        if pilihan_bank == 'MANDIRIVA':
+            st.caption('High confidence Bank Only, potential carryover dan need verification mengikuti regime engine asli; bukan perubahan cutoff.')
+    # Existing Excel export follows unchanged.
 
     output = io.BytesIO()
 
